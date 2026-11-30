@@ -1,5 +1,7 @@
 # AGY Floating HUD — Antigravity 2.0 桌面灵动岛与多形态进度悬浮窗
 
+[![Mentioned in Awesome Antigravity Plugins](https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?logo=google&logoColor=white)](https://github.com/biTQ-m/awesome-antigravity-plugins) [![Plugin Directory](https://img.shields.io/badge/Directory-bitq--m.github.io-0ea5e9)](https://bitq-m.github.io/awesome-antigravity-plugins/zh/)
+
 专为 **Antigravity 2.0 Desktop (macOS)** 打造的全屏置顶多会话实时进度与完成提醒插件。即使你切到浏览器、终端、Xcode 或全屏应用，也能通过屏幕顶部的**原生刘海灵动岛**或屏幕角落的**双态微缩信标 (`NSPanel`)** 一瞥掌握所有并发 Agent 会话的实时动态。
 
 ![AGY Floating HUD — 原生 MacBook 刘海灵动岛与悬停展开预览](docs/assets/hero-dynamic-island.png)
