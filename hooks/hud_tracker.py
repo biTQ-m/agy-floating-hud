@@ -210,6 +210,90 @@ def compute_phase_and_detail(
     return "thinking", "处理中…"
 
 
+def is_unsolicited_server_restart_turn(transcript_path: str) -> bool:
+    """Return True if the tail of transcript_full.jsonl is an automatic daemon-restart
+    recovery turn (`stopped due to server restart`) after a turn that had already finished.
+    """
+    if not transcript_path:
+        return False
+    p = Path(transcript_path)
+    if p.name == "transcript.jsonl":
+        full_cand = p.with_name("transcript_full.jsonl")
+        if full_cand.is_file():
+            p = full_cand
+    if not p.is_file():
+        return False
+
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as fh:
+            if size > 65536:
+                fh.seek(size - 65536)
+                raw_chunk = fh.read().decode("utf-8", errors="ignore")
+                lines = raw_chunk.splitlines()[1:]
+            else:
+                lines = fh.read().decode("utf-8", errors="ignore").splitlines()
+    except OSError:
+        return False
+
+    turn_finished = False
+    in_restart_housekeeping = False
+
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+
+        etype = str(entry.get("type") or "")
+        if etype == "USER_INPUT":
+            turn_finished = False
+            in_restart_housekeeping = False
+            continue
+
+        if etype == "SYSTEM_MESSAGE":
+            content = str(entry.get("content") or "")
+            if "stopped due to server restart" in content:
+                if turn_finished:
+                    in_restart_housekeeping = True
+            elif (
+                "priority=MESSAGE_PRIORITY_LOW" not in content
+                and "[BROWSER_HOST_FACTS" not in content
+                and "[WEBVIEW_BROWSER_HUD]" not in content
+                and "<latest_browser_step_result" not in content
+            ):
+                if turn_finished or in_restart_housekeeping:
+                    in_restart_housekeeping = False
+                    turn_finished = False
+            continue
+
+        tool_calls = entry.get("tool_calls")
+        has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+        calls_ask = has_tools and any(
+            isinstance(tc, dict) and tc.get("name") == "ask_question" for tc in tool_calls
+        )
+
+        if in_restart_housekeeping:
+            if calls_ask:
+                in_restart_housekeeping = False
+            else:
+                continue
+
+        if etype == "PLANNER_RESPONSE":
+            turn_finished = not has_tools
+        elif etype == "ERROR":
+            turn_finished = True
+        else:
+            turn_finished = False
+
+    return in_restart_housekeeping
+
+
 def process_hook_payload(payload: dict[str, Any], data_dir: Path) -> str:
     event_name = str(payload.get("hookEventName") or "")
     conv_id = str(payload.get("conversationId") or "").strip()
@@ -235,6 +319,19 @@ def process_hook_payload(payload: dict[str, Any], data_dir: Path) -> str:
     artifact_dir = str(payload.get("artifactDirectoryPath") or prev.get("artifactDirectoryPath") or "")
     transcript_path = str(payload.get("transcriptPath") or prev.get("transcriptPath") or "")
 
+    prev_phase = str(prev.get("phase") or "")
+    prev_input = str(prev.get("lastUserInput") or "")
+
+    # Do not let unsolicited `stopped due to server restart` auto-recovery turns overwrite
+    # an already-finished session's yesterday timestamp or resurrect it as newly active.
+    if (
+        prev
+        and event_name != "SessionStart"
+        and not (user_input and user_input != prev_input)
+        and is_unsolicited_server_restart_turn(transcript_path)
+    ):
+        return event_name
+
     tool_name, tool_summary = summarize_tool(payload.get("toolCall"))
     tool_error = str(payload.get("error") or "").strip() if event_name in ("PostToolUse", "Stop") else ""
     termination_reason = str(payload.get("terminationReason") or "") if event_name == "Stop" else ""
@@ -247,8 +344,6 @@ def process_hook_payload(payload: dict[str, Any], data_dir: Path) -> str:
         tool_error=tool_error,
     )
 
-    prev_phase = str(prev.get("phase") or "")
-    prev_input = str(prev.get("lastUserInput") or "")
     turn_started_at = str(prev.get("turnStartedAt") or "")
 
     # Reset turn timer when starting a fresh turn after Stop/completion or when user prompt changes

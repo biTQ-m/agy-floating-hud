@@ -107,6 +107,147 @@ class HudTrackerTest(unittest.TestCase):
             self.assertEqual(state["sessions"]["conv-err"]["phase"], "error")
             self.assertEqual(state["sessions"]["conv-cancel"]["phase"], "canceled")
 
+    def test_ignores_unsolicited_server_restart_housekeeping_after_completed_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            logs_dir = root / "brain" / "conv-yesterday" / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            transcript_full = logs_dir / "transcript_full.jsonl"
+
+            # Yesterday's completed turn
+            transcript_full.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "step_index": 10,
+                                "type": "USER_INPUT",
+                                "created_at": "2026-12-01T06:59:59Z",
+                                "content": "<USER_REQUEST>\n检查收录\n</USER_REQUEST>",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "step_index": 11,
+                                "type": "PLANNER_RESPONSE",
+                                "created_at": "2026-12-01T07:02:17Z",
+                                "content": "已完成检查",
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            hud_tracker.process_hook_payload(
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "conv-yesterday",
+                    "transcriptPath": str(transcript_full),
+                    "lastUserInput": "<USER_REQUEST>\n检查收录\n</USER_REQUEST>",
+                    "terminationReason": "NO_TOOL_CALL",
+                },
+                data_dir,
+            )
+
+            # Force yesterday's timestamps in hud_state.json
+            state_file = data_dir / "hud_state.json"
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            saved["sessions"]["conv-yesterday"]["turnStartedAt"] = "2026-12-01T06:59:59+00:00"
+            saved["sessions"]["conv-yesterday"]["completedAt"] = "2026-12-01T07:02:17+00:00"
+            saved["sessions"]["conv-yesterday"]["updatedAt"] = "2026-12-01T07:02:17+00:00"
+            state_file.write_text(json.dumps(saved), encoding="utf-8")
+
+            # Today: Antigravity restarts and injects server-restart notice + auto-recovery steps
+            with transcript_full.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 12,
+                            "type": "SYSTEM_MESSAGE",
+                            "created_at": "2026-12-02T08:18:58Z",
+                            "content": "[Notice] All your background tasks have been stopped due to server restart.",
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 13,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-02T08:19:45Z",
+                            "tool_calls": [{"name": "run_command", "args": {"IsDaemon": True}}],
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 14,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-02T08:20:53Z",
+                            "content": "服务重启自检完成",
+                        }
+                    )
+                    + "\n"
+                )
+
+            hud_tracker.process_hook_payload(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-yesterday",
+                    "transcriptPath": str(transcript_full),
+                    "lastUserInput": "<USER_REQUEST>\n检查收录\n</USER_REQUEST>",
+                },
+                data_dir,
+            )
+            hud_tracker.process_hook_payload(
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "conv-yesterday",
+                    "transcriptPath": str(transcript_full),
+                    "lastUserInput": "<USER_REQUEST>\n检查收录\n</USER_REQUEST>",
+                    "terminationReason": "NO_TOOL_CALL",
+                },
+                data_dir,
+            )
+
+            after_restart = json.loads(state_file.read_text(encoding="utf-8"))["sessions"]["conv-yesterday"]
+            self.assertEqual(after_restart["completedAt"], "2026-12-01T07:02:17+00:00")
+            self.assertEqual(after_restart["updatedAt"], "2026-12-01T07:02:17+00:00")
+            self.assertEqual(after_restart["phase"], "completed")
+
+            # A genuine new user prompt later DOES update the session normally
+            with transcript_full.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 15,
+                            "type": "USER_INPUT",
+                            "created_at": "2026-12-02T09:00:00Z",
+                            "content": "<USER_REQUEST>\n今天再查一次\n</USER_REQUEST>",
+                        }
+                    )
+                    + "\n"
+                )
+
+            hud_tracker.process_hook_payload(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-yesterday",
+                    "transcriptPath": str(transcript_full),
+                    "lastUserInput": "<USER_REQUEST>\n今天再查一次\n</USER_REQUEST>",
+                },
+                data_dir,
+            )
+            resumed = json.loads(state_file.read_text(encoding="utf-8"))["sessions"]["conv-yesterday"]
+            self.assertEqual(resumed["phase"], "thinking")
+            self.assertNotEqual(resumed["updatedAt"], "2026-12-01T07:02:17+00:00")
+
 
 if __name__ == "__main__":
     unittest.main()

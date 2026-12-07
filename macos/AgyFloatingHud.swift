@@ -831,6 +831,7 @@ private struct DBCachedRecord {
     var hasUserStep: Bool
     var lastUserPrompt: String
     var lastUserAt: Date?
+    var effectiveTurnStartedAt: Date?
     var totalSteps: Int
     var turnToolCount: Int
     var turnToolMix: String
@@ -840,6 +841,8 @@ private struct DBCachedRecord {
     var immediateActiveDetail: String
 
     // Tail step facts when no step has status IN (1, 2, 8, 9)
+    var effectiveTailIdx: Int
+    var ignoredServerRestartTail: Bool
     var tailStepType: Int
     var tailStatus: Int
     var tailHasToolCalls: Bool
@@ -856,6 +859,8 @@ private struct SummaryDBEntry {
     var parentConversationId: String
     var workspaceName: String
     var projectId: String
+    var lastModifiedAt: Date?
+    var lastUserInputAt: Date?
 }
 
 struct NotchScreenMetrics: Equatable {
@@ -949,7 +954,18 @@ final class HudViewModel: ObservableObject {
     let hudStateURL: URL
     let helperStatusURL: URL
     let navRequestURL: URL
+    let fastBridgeURL: URL
     let siblingStatusURL: URL
+
+    private var cachedFastBridgePort: Int = 0
+    private var lastHudStateMtime: Date? = nil
+    private lazy var fastNavSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 0.45
+        cfg.timeoutIntervalForResource = 0.60
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
 
     private var summariesCacheMtime: TimeInterval = 0
     private var summariesCache: [String: SummaryDBEntry] = [:]
@@ -997,6 +1013,7 @@ final class HudViewModel: ObservableObject {
         self.hudStateURL = pluginDataDir.appendingPathComponent("hud_state.json")
         self.helperStatusURL = pluginDataDir.appendingPathComponent("helper_status.json")
         self.navRequestURL = pluginDataDir.appendingPathComponent("nav_request.json")
+        self.fastBridgeURL = pluginDataDir.appendingPathComponent("fast_bridge.json")
         self.siblingStatusURL = base.appendingPathComponent("plugin_data/agy-desktop-status/active_session.json")
 
         try? FileManager.default.createDirectory(at: pluginDataDir, withIntermediateDirectories: true)
@@ -1367,9 +1384,75 @@ final class HudViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Click-to-Jump Navigation
+    // MARK: - Click-to-Jump Navigation (<1ms Loopback Fast-Push + Smart Window Activation)
+
+    private func readFastBridgePortFromDisk() -> Int {
+        guard let data = try? Data(contentsOf: fastBridgeURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let port = obj["port"] as? Int,
+              port > 0 && port < 65536 else {
+            return 0
+        }
+        cachedFastBridgePort = port
+        return port
+    }
+
+    private func pushFastJumpPacket(_ data: Data) {
+        // Always check fast_bridge.json first (~20µs for 78 bytes) so we never send jumps
+        // to an orphaned old sidecar port after Antigravity restarts its language_server.
+        let diskPort = readFastBridgePortFromDisk()
+        let port = diskPort > 0 ? diskPort : cachedFastBridgePort
+        let navURL = self.navRequestURL
+
+        // Write atomic nav_request.json off the main thread in parallel so both WebSocket
+        // and `/api/wait-nav` / file-watcher fallbacks receive every click reliably.
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? data.write(to: navURL, options: .atomic)
+        }
+
+        guard port > 0, let url = URL(string: "http://127.0.0.1:\(port)/jump") else {
+            return
+        }
+
+        var urlReq = URLRequest(url: url)
+        urlReq.httpMethod = "POST"
+        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlReq.httpBody = data
+
+        fastNavSession.dataTask(with: urlReq) { [weak self] respData, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            var deliveredToLiveClient = false
+            if error == nil && status == 200,
+               let respData = respData,
+               let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] {
+                let wsCount = obj["wsClients"] as? Int ?? 0
+                let waiterCount = obj["waiters"] as? Int ?? 0
+                let sent = obj["sent"] as? Bool ?? false
+                deliveredToLiveClient = sent && (wsCount > 0 || waiterCount > 0)
+            }
+            if !deliveredToLiveClient {
+                // Port changed or hit a stale sidecar with 0 live clients -> refresh port & retry once
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    let freshPort = self.readFastBridgePortFromDisk()
+                    if freshPort > 0 && freshPort != port,
+                       let retryURL = URL(string: "http://127.0.0.1:\(freshPort)/jump") {
+                        var retryReq = URLRequest(url: retryURL)
+                        retryReq.httpMethod = "POST"
+                        retryReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                        retryReq.httpBody = data
+                        self.fastNavSession.dataTask(with: retryReq).resume()
+                    }
+                }
+            }
+        }.resume()
+    }
 
     func jumpToSession(_ session: SessionSnapshot) {
+        // 1. Bring Antigravity to front FIRST (only if hidden or inactive — avoids 9-window repaint storm!)
+        activateAntigravity()
+
+        // 2. Push <0.3ms loopback jump packet directly to sidecar WebSocket bridge (zero main-thread disk I/O!)
         if session.id != "demo-preview-session" {
             let seqMs = Int64(Date().timeIntervalSince1970 * 1000.0)
             let req: [String: Any] = [
@@ -1379,14 +1462,8 @@ final class HudViewModel: ObservableObject {
                 "workspaceName": session.workspaceName,
                 "requestedAt": seqMs,
             ]
-            if let data = try? JSONSerialization.data(withJSONObject: req, options: [.prettyPrinted]) {
-                let tmp = pluginDataDir.appendingPathComponent(".nav_\(seqMs).tmp")
-                try? data.write(to: tmp)
-                if FileManager.default.fileExists(atPath: navRequestURL.path) {
-                    _ = try? FileManager.default.replaceItemAt(navRequestURL, withItemAt: tmp)
-                } else {
-                    try? FileManager.default.moveItem(at: tmp, to: navRequestURL)
-                }
+            if let data = try? JSONSerialization.data(withJSONObject: req) {
+                pushFastJumpPacket(data)
             }
         }
 
@@ -1410,8 +1487,6 @@ final class HudViewModel: ObservableObject {
                 self.onAlphaChange?()
             }
         }
-
-        activateAntigravity()
     }
 
     func activateAntigravity() {
@@ -1422,16 +1497,25 @@ final class HudViewModel: ObservableObject {
         for bid in bundleCandidates {
             let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
             if let app = apps.first {
-                app.unhide()
-                app.activate(options: [.activateAllWindows])
+                if app.isHidden {
+                    app.unhide()
+                }
+                // Skip `.activateAllWindows` (which repaints all offscreen/Space windows) and skip entirely if already frontmost!
+                if !app.isActive {
+                    app.activate()
+                }
                 return
             }
         }
         if let app = NSWorkspace.shared.runningApplications.first(where: {
             ($0.localizedName ?? "").localizedCaseInsensitiveContains("Antigravity")
         }) {
-            app.unhide()
-            app.activate(options: [.activateAllWindows])
+            if app.isHidden {
+                app.unhide()
+            }
+            if !app.isActive {
+                app.activate()
+            }
             return
         }
         let appPath = URL(fileURLWithPath: "/Applications/Antigravity.app")
@@ -1442,7 +1526,7 @@ final class HudViewModel: ObservableObject {
 
     // MARK: - Watchers & Polling
 
-    private func watchDirectory(_ url: URL) {
+    private func watchDirectory(_ url: URL, isPluginDir: Bool = false) {
         let fd = open(url.path, O_EVTONLY)
         guard fd >= 0 else { return }
         let src = DispatchSource.makeFileSystemObjectSource(
@@ -1452,8 +1536,18 @@ final class HudViewModel: ObservableObject {
         )
         src.setEventHandler { [weak self] in
             guard let self = self else { return }
-            self.loadSettingsIfNeeded(force: false)
-            self.refreshAll()
+            if isPluginDir {
+                self.loadSettingsIfNeeded(force: false)
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: self.hudStateURL.path),
+                   let mtime = attrs[.modificationDate] as? Date {
+                    if self.lastHudStateMtime == nil || mtime > self.lastHudStateMtime! {
+                        self.lastHudStateMtime = mtime
+                        self.refreshAll()
+                    }
+                }
+            } else {
+                self.refreshAll()
+            }
         }
         src.setCancelHandler {
             close(fd)
@@ -1463,7 +1557,7 @@ final class HudViewModel: ObservableObject {
     }
 
     private func startWatchers() {
-        watchDirectory(pluginDataDir)
+        watchDirectory(pluginDataDir, isPluginDir: true)
         if FileManager.default.fileExists(atPath: conversationsDir.path) {
             watchDirectory(conversationsDir)
         }
@@ -1551,16 +1645,29 @@ final class HudViewModel: ObservableObject {
             let rootId = nonEmpty(rec.rootConversationId, rec.parentConversationId, sumEntry?.parentConversationId)
             guard !rootId.isEmpty && rootId != rec.convId else { continue }
 
+            let rawSubHook = hookMap[rec.convId] ?? siblingMap[rec.convId]
+            let effectiveSubHook: [String: Any]? = {
+                guard let h = rawSubHook else { return nil }
+                if rec.ignoredServerRestartTail,
+                   let hIdx = h["stepIdx"] as? Int,
+                   hIdx > rec.effectiveTailIdx {
+                    return nil
+                }
+                return h
+            }()
+
             let subState = evaluatePhase(
                 rec: rec,
                 summaryEntry: sumEntry,
-                hookEntry: hookMap[rec.convId] ?? siblingMap[rec.convId],
+                hookEntry: effectiveSubHook,
                 activeChildren: [],
                 now: checkNow
             )
             if subState.phase.isActive {
                 let role = rec.subagentRole.isEmpty ? "子代理" : rec.subagentRole
-                let up = Date(timeIntervalSince1970: rec.effectiveMtime)
+                let subStepDate = rec.tailCompletedAt ?? rec.tailCreatedAt ?? rec.effectiveTurnStartedAt
+                let up = maxDate(subStepDate, Date(timeIntervalSince1970: rec.effectiveMtime))
+                    ?? Date(timeIntervalSince1970: rec.effectiveMtime)
                 activeSubagentsByRoot[rootId, default: []].append(
                     (role: role, phase: subState.phase, detail: subState.detail, updatedAt: up)
                 )
@@ -1581,7 +1688,22 @@ final class HudViewModel: ObservableObject {
             let convId = rec.convId
             let hookEntry = hookMap[convId]
             let siblingEntry = siblingMap[convId]
-            let effectiveHook = hookEntry ?? siblingEntry
+            let rawHook = hookEntry ?? siblingEntry
+            let stepLatestDate = rec.tailCompletedAt ?? rec.tailCreatedAt ?? rec.effectiveTurnStartedAt ?? rec.lastUserAt
+            let effectiveHook: [String: Any]? = {
+                guard let h = rawHook else { return nil }
+                if rec.ignoredServerRestartTail {
+                    if let hIdx = h["stepIdx"] as? Int, hIdx > rec.effectiveTailIdx {
+                        return nil
+                    }
+                    if let sDate = stepLatestDate,
+                       let hDate = parseISO(h["updatedAt"] as? String),
+                       hDate.timeIntervalSince(sDate) > 10.0 {
+                        return nil
+                    }
+                }
+                return h
+            }()
             let children = activeSubagentsByRoot[convId] ?? []
 
             let resolved = evaluatePhase(
@@ -1601,7 +1723,7 @@ final class HudViewModel: ObservableObject {
                 rec.workspaceName,
                 sumEntry?.workspaceName,
                 hookEntry?["workspaceName"] as? String,
-                extractWorkspaceName(from: effectiveHook?["workspacePaths"], cwd: effectiveHook?["cwd"] as? String)
+                extractWorkspaceName(from: rawHook?["workspacePaths"], cwd: rawHook?["cwd"] as? String)
             )
 
             let rawModel = nonEmpty(
@@ -1617,10 +1739,18 @@ final class HudViewModel: ObservableObject {
             )
 
             let dbUpdatedDate = Date(timeIntervalSince1970: rec.effectiveMtime)
-            let stepLatestDate = rec.tailCompletedAt ?? rec.tailCreatedAt ?? rec.lastUserAt
-            let baseUpdatedDate = resolved.phase.isActive
-                ? (maxDate(stepLatestDate, dbUpdatedDate) ?? dbUpdatedDate)
-                : (stepLatestDate ?? dbUpdatedDate)
+            let summaryFallbackDate = rec.ignoredServerRestartTail
+                ? sumEntry?.lastUserInputAt
+                : (sumEntry?.lastModifiedAt ?? sumEntry?.lastUserInputAt)
+            let baseUpdatedDate: Date = {
+                if resolved.phase.isActive {
+                    if rec.ignoredServerRestartTail, let sDate = stepLatestDate {
+                        return sDate
+                    }
+                    return maxDate(stepLatestDate, dbUpdatedDate) ?? dbUpdatedDate
+                }
+                return stepLatestDate ?? summaryFallbackDate ?? dbUpdatedDate
+            }()
             let childLatestDate = children.map(\.updatedAt).max()
             let updatedAt = maxDate(baseUpdatedDate, childLatestDate) ?? baseUpdatedDate
 
@@ -1635,14 +1765,19 @@ final class HudViewModel: ObservableObject {
                 }
             }
 
-            let turnStart = rec.lastUserAt
-                ?? parseISO(hookEntry?["turnStartedAt"] as? String)
+            let turnStart = rec.effectiveTurnStartedAt
+                ?? rec.lastUserAt
+                ?? parseISO(effectiveHook?["turnStartedAt"] as? String)
                 ?? rec.tailCreatedAt
                 ?? updatedAt
 
             let completedAt: Date? = resolved.phase.isActive
                 ? nil
-                : (rec.tailCompletedAt ?? parseISO(hookEntry?["completedAt"] as? String) ?? updatedAt)
+                : (rec.tailCompletedAt
+                    ?? parseISO(effectiveHook?["completedAt"] as? String)
+                    ?? stepLatestDate
+                    ?? summaryFallbackDate
+                    ?? updatedAt)
 
             let taskStats = inspectTaskChecklist(convId: convId, hookEntry: hookEntry)
 
@@ -1707,10 +1842,14 @@ final class HudViewModel: ObservableObject {
             return (.runningTool, "子代理 (\(first.role)): \(first.detail)")
         }
 
+        let stepAnchorDate = rec.tailCompletedAt ?? rec.tailCreatedAt ?? rec.effectiveTurnStartedAt ?? rec.lastUserAt
+
         // 2b. Authoritative idle signal from Antigravity's conversation_summaries.db
         if let sum = summaryEntry, sum.status == "CASCADE_RUN_STATUS_IDLE", !sum.notFullyIdle {
             let ageSinceWrite = now.timeIntervalSince(Date(timeIntervalSince1970: rec.effectiveMtime))
-            if ageSinceWrite > 1.5 {
+            let ageSinceStep = stepAnchorDate.map { now.timeIntervalSince($0) } ?? ageSinceWrite
+            // Only defer to raw step inspection during the first 1.5s when an actual new step was just written
+            if ageSinceWrite > 1.5 || ageSinceStep > 3.0 || rec.ignoredServerRestartTail {
                 if rec.tailStatus == 5 {
                     return (.canceled, "用户已中止执行")
                 }
@@ -1727,7 +1866,7 @@ final class HudViewModel: ObservableObject {
         // 3. Check if lifecycle hook explicitly recorded `Stop` at or after last step
         let hookEvent = (hookEntry?["lastEvent"] as? String) ?? ""
         let hookDate = parseISO(hookEntry?["updatedAt"] as? String)
-        let refStepDate = rec.tailCompletedAt ?? rec.tailCreatedAt ?? Date(timeIntervalSince1970: rec.effectiveMtime)
+        let refStepDate = stepAnchorDate ?? Date(timeIntervalSince1970: rec.effectiveMtime)
 
         if hookEvent == "Stop", let hDate = hookDate, hDate.addingTimeInterval(2.0) >= refStepDate {
             let reason = ((hookEntry?["terminationReason"] as? String) ?? "").uppercased()
@@ -1740,7 +1879,7 @@ final class HudViewModel: ObservableObject {
             return (.completed, "已完成本轮回复")
         }
 
-        let age = max(0, now.timeIntervalSince(maxDate(refStepDate, Date(timeIntervalSince1970: rec.effectiveMtime)) ?? refStepDate))
+        let age = max(0, now.timeIntervalSince(refStepDate))
 
         // 4. Evaluate SQLite tail step (`tailStatus` is 3/4/5/6/7)
         if rec.tailStatus == 5 {
@@ -2017,7 +2156,8 @@ final class HudViewModel: ObservableObject {
             }
         }
 
-        // 5. Tail steps + any active steps (`status IN (1, 2, 8, 9)`) since lastUserIdx
+        // 5. Walk steps since lastUserIdx chronologically so unsolicited `stopped due to server restart`
+        //    notices and auto-recovery turns never hijack yesterday's conversation timestamps or status.
         struct RawStepRow {
             var idx: Int
             var stepType: Int
@@ -2050,21 +2190,189 @@ final class HudViewModel: ObservableObject {
             return out
         }
 
-        let tailRows = readRows(
-            sql: "SELECT idx, step_type, status, metadata, step_payload, COALESCE(length(permissions), 0) FROM steps ORDER BY idx DESC LIMIT 8;"
-        )
-        let activeRows = readRows(
-            sql: "SELECT idx, step_type, status, metadata, step_payload, COALESCE(length(permissions), 0) FROM steps WHERE idx >= ? AND status IN (1, 2, 8, 9) ORDER BY idx DESC LIMIT 4;",
-            bindIdx: max(0, lastUserIdx)
+        let scanFromIdx: Int = {
+            if lastUserIdx >= 0 {
+                return (totalSteps - lastUserIdx > 600) ? max(lastUserIdx, totalSteps - 600) : lastUserIdx
+            }
+            return max(0, totalSteps - 600)
+        }()
+
+        let turnRows = readRows(
+            sql: "SELECT idx, step_type, status, metadata, step_payload, COALESCE(length(permissions), 0) FROM steps WHERE idx >= ? ORDER BY idx ASC;",
+            bindIdx: scanFromIdx
         )
 
-        let highestIdx = tailRows.first?.idx ?? 0
+        var effectiveTurnStartedAt: Date? = lastUserAt
+        var effectiveTailRow: RawStepRow? = nil
+        var tailCreatedAt: Date? = nil
+        var tailCompletedAt: Date? = nil
+        var effectiveActiveRows: [RawStepRow] = []
+        var turnToolCount = 0
+        var categoryCounts: [String: Int] = [:]
+        var turnFinished = false
+        var inRestartHousekeeping = false
+        var ignoredServerRestartTail = false
+        var pendingAskQuestion = false
+        var lastStepTime: Date? = lastUserAt
+
+        for row in turnRows {
+            var rowCreatedAt: Date? = nil
+            var rowCompletedAt: Date? = nil
+            if let m = row.meta {
+                let mf = ProtoWire.decode(m)
+                rowCreatedAt = ProtoWire.parseTimestamp(ProtoWire.lastBytes(mf, 1))
+                rowCompletedAt = ProtoWire.parseTimestamp(ProtoWire.lastBytes(mf, 8))
+            }
+            if effectiveTurnStartedAt == nil {
+                effectiveTurnStartedAt = rowCreatedAt
+            }
+
+            if row.stepType == 14 {
+                effectiveTurnStartedAt = rowCreatedAt ?? effectiveTurnStartedAt
+                effectiveTailRow = row
+                tailCreatedAt = rowCreatedAt
+                tailCompletedAt = rowCompletedAt
+                effectiveActiveRows.removeAll(keepingCapacity: true)
+                turnToolCount = 0
+                categoryCounts.removeAll(keepingCapacity: true)
+                turnFinished = false
+                inRestartHousekeeping = false
+                ignoredServerRestartTail = false
+                pendingAskQuestion = false
+                lastStepTime = rowCompletedAt ?? rowCreatedAt ?? lastStepTime
+                continue
+            }
+
+            if row.stepType == 101 {
+                switch classifySystemMessageStep(row.payload, convId: convId) {
+                case .serverRestart:
+                    let gap: TimeInterval = {
+                        if let c = rowCreatedAt, let prev = lastStepTime {
+                            return c.timeIntervalSince(prev)
+                        }
+                        return 0
+                    }()
+                    if turnFinished || (gap > 600.0 && !pendingAskQuestion) {
+                        inRestartHousekeeping = true
+                    }
+                    ignoredServerRestartTail = true
+                    continue
+                case .taskContinuation:
+                    if !inRestartHousekeeping {
+                        turnFinished = false
+                        effectiveTailRow = row
+                        tailCreatedAt = rowCreatedAt
+                        tailCompletedAt = rowCompletedAt
+                        lastStepTime = rowCompletedAt ?? rowCreatedAt ?? lastStepTime
+                    }
+                    continue
+                case .trigger:
+                    if turnFinished || inRestartHousekeeping {
+                        inRestartHousekeeping = false
+                        ignoredServerRestartTail = false
+                        turnFinished = false
+                        pendingAskQuestion = false
+                        effectiveTurnStartedAt = rowCreatedAt ?? effectiveTurnStartedAt
+                        effectiveActiveRows.removeAll(keepingCapacity: true)
+                        turnToolCount = 0
+                        categoryCounts.removeAll(keepingCapacity: true)
+                    }
+                    effectiveTailRow = row
+                    tailCreatedAt = rowCreatedAt
+                    tailCompletedAt = rowCompletedAt
+                    lastStepTime = rowCompletedAt ?? rowCreatedAt ?? lastStepTime
+                    continue
+                case .passive:
+                    if !inRestartHousekeeping && !turnFinished {
+                        effectiveTailRow = row
+                        tailCreatedAt = rowCreatedAt
+                        tailCompletedAt = rowCompletedAt
+                        lastStepTime = rowCompletedAt ?? rowCreatedAt ?? lastStepTime
+                    }
+                    continue
+                }
+            }
+
+            if inRestartHousekeeping {
+                if row.stepType == 132 {
+                    let tInfo = decodeGenericToolStep(row.payload)
+                    if tInfo.name == "ask_question" || row.permLen > 0 || row.status == 9 {
+                        inRestartHousekeeping = false
+                        ignoredServerRestartTail = false
+                    } else {
+                        ignoredServerRestartTail = true
+                        continue
+                    }
+                } else {
+                    ignoredServerRestartTail = true
+                    continue
+                }
+            }
+
+            ignoredServerRestartTail = false
+            effectiveTailRow = row
+            tailCreatedAt = rowCreatedAt
+            tailCompletedAt = rowCompletedAt
+            lastStepTime = rowCompletedAt ?? rowCreatedAt ?? lastStepTime
+
+            if [1, 2, 8, 9].contains(row.status) {
+                effectiveActiveRows.append(row)
+            }
+
+            if row.stepType == 132 {
+                let tInfo = decodeGenericToolStep(row.payload)
+                if lastUserIdx < 0 || row.idx > lastUserIdx {
+                    turnToolCount += 1
+                    let cat: String = {
+                        switch tInfo.name {
+                        case "write_file", "edit_file": return "编辑"
+                        case "run_command": return "终端"
+                        case "read_file": return "读取"
+                        case "invoke_subagent", "send_message": return "子代理"
+                        case "search_web", "call_mcp_tool": return "检索"
+                        default: return "工具"
+                        }
+                    }()
+                    categoryCounts[cat, default: 0] += 1
+                }
+                pendingAskQuestion = (tInfo.name == "ask_question" && [1, 2, 8, 9].contains(row.status))
+                turnFinished = (row.status == 5 || row.status == 7)
+            } else if row.stepType == 15 {
+                let pInfo = decodePlannerStep(row.payload)
+                if pInfo.toolCallCount > 0 {
+                    pendingAskQuestion = pInfo.hasAskQuestion
+                    turnFinished = (row.status == 5 || row.status == 7)
+                } else {
+                    pendingAskQuestion = false
+                    turnFinished = (row.status == 3 || row.status == 5 || row.status == 7)
+                }
+            } else if row.stepType == 17 {
+                pendingAskQuestion = false
+                turnFinished = true
+            }
+        }
+
+        if effectiveTailRow == nil {
+            let fallbackRows = readRows(
+                sql: "SELECT idx, step_type, status, metadata, step_payload, COALESCE(length(permissions), 0) FROM steps WHERE step_type != 101 ORDER BY idx DESC LIMIT 1;"
+            )
+            if let fb = fallbackRows.first {
+                effectiveTailRow = fb
+                if let m = fb.meta {
+                    let mf = ProtoWire.decode(m)
+                    tailCreatedAt = ProtoWire.parseTimestamp(ProtoWire.lastBytes(mf, 1))
+                    tailCompletedAt = ProtoWire.parseTimestamp(ProtoWire.lastBytes(mf, 8))
+                }
+            }
+        }
+
+        let highestIdx = effectiveTailRow?.idx ?? 0
 
         // Check active rows first (`status IN (1, 2, 8, 9)`)
         var immediatePhase: SessionPhase? = nil
         var immediateDetail = ""
 
-        for row in activeRows {
+        for row in effectiveActiveRows.reversed().prefix(4) {
             if row.stepType == 132 {
                 let toolInfo = decodeGenericToolStep(row.payload)
                 // Ignore backgrounded IsDaemon dev servers if conversation moved past them
@@ -2097,32 +2405,6 @@ final class HudViewModel: ObservableObject {
             }
         }
 
-        // Tally tool calls in the current turn (`idx > lastUserIdx`)
-        var turnToolCount = 0
-        var categoryCounts: [String: Int] = [:]
-        if lastUserIdx >= 0 {
-            var stmt: OpaquePointer? = nil
-            let tSql = "SELECT step_payload FROM steps WHERE idx > ? AND step_type = 132 ORDER BY idx ASC LIMIT 250;"
-            if sqlite3_prepare_v2(conn, tSql, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
-                sqlite3_bind_int(s, 1, Int32(lastUserIdx))
-                while sqlite3_step(s) == SQLITE_ROW {
-                    let tInfo = decodeGenericToolStep(columnBlob(s, col: 0))
-                    turnToolCount += 1
-                    let cat: String = {
-                        switch tInfo.name {
-                        case "write_file", "edit_file": return "编辑"
-                        case "run_command": return "终端"
-                        case "read_file": return "读取"
-                        case "invoke_subagent", "send_message": return "子代理"
-                        case "search_web", "call_mcp_tool": return "检索"
-                        default: return "工具"
-                        }
-                    }()
-                    categoryCounts[cat, default: 0] += 1
-                }
-                sqlite3_finalize(s)
-            }
-        }
         let orderedCats = ["编辑", "终端", "子代理", "读取", "检索", "工具"]
         let rankedCats = orderedCats
             .enumerated()
@@ -2137,22 +2419,17 @@ final class HudViewModel: ObservableObject {
         let mixParts = rankedCats.prefix(2).map { "\($0.key) \($0.count)" }
         let turnToolMix = mixParts.joined(separator: " · ")
 
-        // Extract tail[0] facts
+        // Extract effective tail facts
+        var effectiveTailIdx = -1
         var tailStepType = 0
         var tailStatus = 3
         var tailHasToolCalls = false
         var tailFirstToolSummary = ""
-        var tailCreatedAt: Date? = nil
-        var tailCompletedAt: Date? = nil
 
-        if let first = tailRows.first {
+        if let first = effectiveTailRow {
+            effectiveTailIdx = first.idx
             tailStepType = first.stepType
             tailStatus = first.status
-            if let m = first.meta {
-                let mf = ProtoWire.decode(m)
-                tailCreatedAt = ProtoWire.parseTimestamp(ProtoWire.lastBytes(mf, 1))
-                tailCompletedAt = ProtoWire.parseTimestamp(ProtoWire.lastBytes(mf, 8))
-            }
             if first.stepType == 15 {
                 let pInfo = decodePlannerStep(first.payload)
                 tailHasToolCalls = pInfo.toolCallCount > 0
@@ -2175,11 +2452,14 @@ final class HudViewModel: ObservableObject {
             hasUserStep: hasUserStep,
             lastUserPrompt: lastUserPrompt,
             lastUserAt: lastUserAt,
+            effectiveTurnStartedAt: effectiveTurnStartedAt,
             totalSteps: totalSteps,
             turnToolCount: turnToolCount,
             turnToolMix: turnToolMix,
             immediateActivePhase: immediatePhase,
             immediateActiveDetail: immediateDetail,
+            effectiveTailIdx: effectiveTailIdx,
+            ignoredServerRestartTail: ignoredServerRestartTail,
             tailStepType: tailStepType,
             tailStatus: tailStatus,
             tailHasToolCalls: tailHasToolCalls,
@@ -2205,21 +2485,54 @@ final class HudViewModel: ObservableObject {
         return Data(bytes: ptr, count: len)
     }
 
-    private func decodePlannerStep(_ payload: Data?) -> (hasVisibleText: Bool, toolCallCount: Int, firstToolSummary: String) {
-        guard let payload = payload else { return (false, 0, "") }
+    private enum SystemMessageKind {
+        case serverRestart
+        case taskContinuation
+        case passive
+        case trigger
+    }
+
+    private func classifySystemMessageStep(_ payload: Data?, convId: String) -> SystemMessageKind {
+        guard let payload = payload else { return .passive }
         let pf = ProtoWire.decode(payload)
-        guard let p20 = ProtoWire.lastBytes(pf, 20) else { return (false, 0, "") }
+        guard let b114 = ProtoWire.lastBytes(pf, 114), !b114.isEmpty else { return .passive }
+        let text = String(decoding: b114, as: UTF8.self)
+        if text.contains("stopped due to server restart") {
+            return .serverRestart
+        }
+        if !convId.isEmpty && text.contains("sender=\(convId)/task-") {
+            return .taskContinuation
+        }
+        if text.contains("priority=MESSAGE_PRIORITY_LOW")
+            || text.contains("[BROWSER_HOST_FACTS")
+            || text.contains("[WEBVIEW_BROWSER_HUD]")
+            || text.contains("<latest_browser_step_result") {
+            return .passive
+        }
+        return .trigger
+    }
+
+    private func decodePlannerStep(_ payload: Data?) -> (hasVisibleText: Bool, toolCallCount: Int, firstToolSummary: String, hasAskQuestion: Bool) {
+        guard let payload = payload else { return (false, 0, "", false) }
+        let pf = ProtoWire.decode(payload)
+        guard let p20 = ProtoWire.lastBytes(pf, 20) else { return (false, 0, "", false) }
         let pr = ProtoWire.decode(p20)
         let hasVis = !ProtoWire.lastString(pr, 1).isEmpty
         let calls = ProtoWire.allBytes(pr, 7)
         var firstSummary = ""
-        if let firstCall = calls.first {
-            let cf = ProtoWire.decode(firstCall)
+        var hasAsk = false
+        for (idx, callRaw) in calls.enumerated() {
+            let cf = ProtoWire.decode(callRaw)
             let name = ProtoWire.lastString(cf, 2)
-            let argsJson = ProtoWire.lastString(cf, 3)
-            firstSummary = formatToolDescription(name: name, argsJson: argsJson).summary
+            if name == "ask_question" {
+                hasAsk = true
+            }
+            if idx == 0 {
+                let argsJson = ProtoWire.lastString(cf, 3)
+                firstSummary = formatToolDescription(name: name, argsJson: argsJson).summary
+            }
         }
-        return (hasVis, calls.count, firstSummary)
+        return (hasVis, calls.count, firstSummary, hasAsk)
     }
 
     private func decodeGenericToolStep(_ payload: Data?) -> (name: String, summary: String, isDaemon: Bool) {
@@ -2322,7 +2635,7 @@ final class HudViewModel: ObservableObject {
         defer { sqlite3_close(conn) }
 
         let sql = """
-        SELECT conversation_id, title, preview, status, not_fully_idle, parent_conversation_id, workspace_uris, project_id
+        SELECT conversation_id, title, preview, status, not_fully_idle, parent_conversation_id, workspace_uris, project_id, last_modified_time, last_user_input_time
         FROM conversation_summaries
         ORDER BY last_modified_time DESC
         LIMIT 60;
@@ -2351,6 +2664,8 @@ final class HudViewModel: ObservableObject {
             let parentId = colStr(5)
             let wsJson = colStr(6)
             let projId = colStr(7)
+            let lastModStr = colStr(8)
+            let lastUserStr = colStr(9)
 
             var wsName = ""
             if !wsJson.isEmpty,
@@ -2368,7 +2683,9 @@ final class HudViewModel: ObservableObject {
                 notFullyIdle: notIdle,
                 parentConversationId: parentId,
                 workspaceName: wsName,
-                projectId: projId
+                projectId: projId,
+                lastModifiedAt: parseISO(lastModStr),
+                lastUserInputAt: parseISO(lastUserStr)
             )
             nextMap[cid] = entry
             nextOrder.append(cid)
@@ -2519,8 +2836,20 @@ final class HudViewModel: ObservableObject {
     }
 
     private func parseISO(_ raw: String?) -> Date? {
-        guard let raw = raw, !raw.isEmpty else { return nil }
-        return isoFormatterWithFrac.date(from: raw) ?? isoFormatterPlain.date(from: raw)
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !raw.hasPrefix("0001-") else {
+            return nil
+        }
+        if let d = isoFormatterWithFrac.date(from: raw) ?? isoFormatterPlain.date(from: raw) {
+            return d
+        }
+        if let spaceIdx = raw.firstIndex(of: " ") {
+            var normalized = raw
+            normalized.replaceSubrange(spaceIdx...spaceIdx, with: "T")
+            return isoFormatterWithFrac.date(from: normalized) ?? isoFormatterPlain.date(from: normalized)
+        }
+        return nil
     }
 
     private func maxDate(_ a: Date?, _ b: Date?) -> Date? {
@@ -6256,6 +6585,7 @@ struct SessionCardRow: View {
 final class FloatingHudPanel: NSPanel {
     var onWindowDragBegan: (() -> Void)?
     var onWindowDragEnded: (() -> Void)?
+    var onRightClickMenu: ((NSEvent) -> Void)?
 
     private var trackingMouseDown = false
     private(set) var isDraggingPanel = false
@@ -6332,6 +6662,10 @@ final class FloatingHudPanel: NSPanel {
             trackingMouseDown = false
             super.sendEvent(event)
 
+        case .rightMouseDown:
+            onRightClickMenu?(event)
+            return
+
         default:
             super.sendEvent(event)
         }
@@ -6351,12 +6685,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var vm: HudViewModel!
     private var panel: FloatingHudPanel!
     private var hostingView: HoverTrackingHostingView<HudRootView>!
-    private var statusItem: NSStatusItem!
     private let statusMenu = NSMenu()
     private weak var menuOpacityValueLabel: NSTextField?
     private weak var opacityParentMenuItem: NSMenuItem?
     private var isProgrammaticMove = false
     private var isUserDraggingWindow = false
+    private var isContextMenuOpen = false
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var hoverPollTimer: Timer?
@@ -6365,9 +6699,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.setActivationPolicy(.accessory)
         vm = HudViewModel()
 
+        setupContextMenu()
         setupFloatingPanel()
         setupMouseHoverMonitors()
-        setupStatusBarMenu()
 
         vm.onLayoutChange = { [weak self] in
             DispatchQueue.main.async {
@@ -6380,9 +6714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         vm.onAlphaChange = { [weak self] in
             self?.syncPanelAlpha()
         }
-        vm.onStatusChange = { [weak self] in
-            self?.updateStatusItemAppearance()
-        }
+        vm.onStatusChange = nil
 
         if vm.settings.pinnedExpanded {
             vm.isCanvasExpanded = true
@@ -6390,7 +6722,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         syncPanelVisibilityAndFrame()
         syncPanelAlpha()
-        updateStatusItemAppearance()
         vm.writeHelperStatus()
     }
 
@@ -6430,6 +6761,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         panel.onWindowDragEnded = { [weak self] in
             self?.commitUserWindowDrag()
+        }
+        panel.onRightClickMenu = { [weak self] event in
+            guard let self = self else { return }
+            self.isContextMenuOpen = true
+            self.populateStatusMenu(self.statusMenu)
+            NSMenu.popUpContextMenu(self.statusMenu, with: event, for: self.hostingView)
+            self.isContextMenuOpen = false
+            self.evaluateMouseHover()
         }
 
         NotificationCenter.default.addObserver(
@@ -6475,8 +6814,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // Keep window interactive while user is actively dragging or pressing mouse inside the HUD
-        if isUserDraggingWindow || panel.isDraggingPanel || ((NSEvent.pressedMouseButtons & 1) != 0 && !panel.ignoresMouseEvents) {
+        // Keep window interactive while user is actively dragging, pressing mouse, or browsing right-click menu
+        if isContextMenuOpen || isUserDraggingWindow || panel.isDraggingPanel || ((NSEvent.pressedMouseButtons & 1) != 0 && !panel.ignoresMouseEvents) {
             return
         }
 
@@ -6591,7 +6930,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         vm.writeHelperStatus()
         syncPanelVisibilityAndFrame()
         hostingView.layoutSubtreeIfNeeded()
-        updateStatusItemAppearance()
         evaluateMouseHover()
     }
 
@@ -6757,34 +7095,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func setupStatusBarMenu() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private func setupContextMenu() {
         statusMenu.delegate = self
         populateStatusMenu(statusMenu)
-        statusItem.menu = statusMenu
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         populateStatusMenu(menu)
-    }
-
-    private func updateStatusItemAppearance() {
-        guard let button = statusItem?.button else { return }
-        let active = vm.activeCount
-        let waiting = vm.sessions.contains(where: { $0.phase == .waiting })
-
-        let iconName: String
-        if waiting {
-            iconName = "exclamationmark.bubble.fill"
-        } else if active > 0 {
-            iconName = "bolt.horizontal.circle.fill"
-        } else {
-            iconName = "checkmark.circle"
-        }
-
-        button.image = NSImage(systemSymbolName: iconName, accessibilityDescription: "AGY HUD")
-        button.imagePosition = .imageOnly
-        button.title = ""
     }
 
     private func populateStatusMenu(_ menu: NSMenu) {

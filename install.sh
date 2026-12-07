@@ -125,15 +125,22 @@ else
 fi
 
 if [[ "${AUTO_LAUNCH}" == "1" && "$(uname -s)" == "Darwin" ]]; then
+  FAST_BRIDGE_JSON="${DATA_DIR}/fast_bridge.json"
+  if [[ -f "${FAST_BRIDGE_JSON}" ]]; then
+    FB_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pid",""))' "${FAST_BRIDGE_JSON}" 2>/dev/null || true)"
+    if [[ -n "${FB_PID}" ]]; then
+      kill -TERM "${FB_PID}" 2>/dev/null || true
+    fi
+  fi
+
   SIDECAR_LOG="${HOME}/.gemini/antigravity/sidecar_data/${PLUGIN_NAME}/floating_hud/logs/sidecar.log"
   if [[ -f "${SIDECAR_LOG}" ]]; then
-    LAST_PORT="$(grep -Eo '127\.0\.0\.1:[0-9]+' "${SIDECAR_LOG}" | tail -n 1 | cut -d: -f2 || true)"
-    if [[ -n "${LAST_PORT}" ]]; then
-      SIDECAR_PID="$(lsof -ti tcp:"${LAST_PORT}" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
+    for PORT in $(grep -Eo '127\.0\.0\.1:[0-9]+' "${SIDECAR_LOG}" | tail -n 5 | cut -d: -f2 | sort -u || true); do
+      SIDECAR_PID="$(lsof -ti tcp:"${PORT}" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
       if [[ -n "${SIDECAR_PID}" ]]; then
         kill -TERM "${SIDECAR_PID}" 2>/dev/null || true
       fi
-    fi
+    done
   fi
 
   ACTIVE_APP="${TARGET_DIR}/macos/AgyFloatingHud.app"
@@ -141,6 +148,6 @@ if [[ "${AUTO_LAUNCH}" == "1" && "$(uname -s)" == "Darwin" ]]; then
     pkill -x AgyFloatingHud 2>/dev/null || true
     sleep 0.2
     open -g -a "${ACTIVE_APP}"
-    echo "Launched AGY Floating HUD on desktop (check top-right capsule & macOS menu bar icon)."
+    echo "Launched AGY Floating HUD on desktop (right-click HUD or open Antigravity side panel to configure)."
   fi
 fi

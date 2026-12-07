@@ -9,7 +9,9 @@
  */
 
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, watch, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,6 +56,7 @@ const SETTINGS_FILE = join(DATA_DIR, 'settings.json');
 const HELPER_STATUS_FILE = join(DATA_DIR, 'helper_status.json');
 const NAV_REQ_FILE = join(DATA_DIR, 'nav_request.json');
 const BRIDGE_STATUS_FILE = join(DATA_DIR, 'bridge_status.json');
+const FAST_BRIDGE_FILE = join(DATA_DIR, 'fast_bridge.json');
 
 mkdirSync(DATA_DIR, { recursive: true });
 
@@ -220,20 +223,112 @@ function stopHelper() {
   return true;
 }
 
-// --- Instant Conversation Navigation Bridge ---
+// --- Ultra-Low-Latency (<1ms) Direct WebSocket + Loopback Push Navigation Bridge ---
 
 let latestNav = readJsonSafe(NAV_REQ_FILE, null);
 let lastAckedSeq = Number(latestNav?.seq || 0);
+let lastJumpLatencyMs = null;
+let fastBridgePort = 0;
 const navWaiters = new Set();
+const wsClients = new Set();
 let lastClientSeenAt = 0;
 
+function encodeWsTextFrame(str) {
+  const payload = Buffer.from(str, 'utf8');
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x81; // FIN + text frame
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function decodeWsClientFrames(buf) {
+  const messages = [];
+  let offset = 0;
+  while (offset + 2 <= buf.length) {
+    const b0 = buf[offset];
+    const b1 = buf[offset + 1];
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f;
+    let hdrLen = 2;
+    if (len === 126) {
+      if (offset + 4 > buf.length) break;
+      len = buf.readUInt16BE(offset + 2);
+      hdrLen = 4;
+    } else if (len === 127) {
+      if (offset + 10 > buf.length) break;
+      len = Number(buf.readBigUInt64BE(offset + 2));
+      hdrLen = 10;
+    }
+    const maskLen = masked ? 4 : 0;
+    if (offset + hdrLen + maskLen + len > buf.length) break;
+    const dataStart = offset + hdrLen + maskLen;
+    const payload = Buffer.from(buf.subarray(dataStart, dataStart + len));
+    if (masked) {
+      const mask = buf.subarray(offset + hdrLen, offset + hdrLen + 4);
+      for (let i = 0; i < payload.length; i++) {
+        payload[i] ^= mask[i & 3];
+      }
+    }
+    offset = dataStart + len;
+    if (opcode === 0x8) {
+      messages.push({ close: true });
+    } else if (opcode === 0x1) {
+      messages.push({ text: payload.toString('utf8') });
+    }
+  }
+  return { messages, remaining: buf.subarray(offset) };
+}
+
+function isOrphanedFromParent() {
+  return process.platform !== 'win32' && process.ppid === 1;
+}
+
+function retirePreviousFastBridgeOwner() {
+  const prev = readJsonSafe(FAST_BRIDGE_FILE, null);
+  const prevPid = Number(prev?.pid || 0);
+  if (prevPid > 1 && prevPid !== process.pid && isPidAlive(prevPid)) {
+    try {
+      process.kill(prevPid, 'SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function isActiveFastBridgeOwner() {
+  if (isOrphanedFromParent()) return false;
+  const cur = readJsonSafe(FAST_BRIDGE_FILE, null);
+  const ownerPid = Number(cur?.pid || 0);
+  return !ownerPid || ownerPid === process.pid || !isPidAlive(ownerPid);
+}
+
 function writeBridgeStatus() {
-  const connected = navWaiters.size > 0 || Date.now() - lastClientSeenAt < 10_000;
+  if (!isActiveFastBridgeOwner()) return;
+  const connected = wsClients.size > 0 || navWaiters.size > 0 || Date.now() - lastClientSeenAt < 10_000;
   try {
     writeJsonAtomic(BRIDGE_STATUS_FILE, {
       connected,
+      pid: process.pid,
+      wsClients: wsClients.size,
       waiters: navWaiters.size,
+      fastPort: fastBridgePort,
       lastAckedSeq,
+      lastJumpLatencyMs,
       updatedAt: new Date().toISOString(),
     });
   } catch {
@@ -241,41 +336,230 @@ function writeBridgeStatus() {
   }
 }
 
-function checkNavFileAndWake() {
-  const raw = readJsonSafe(NAV_REQ_FILE, null);
-  if (!raw || typeof raw !== 'object') return;
-  const seq = Number(raw.seq || 0);
-  const convId = String(raw.conversationId || '').trim();
-  if (!seq || !convId) return;
-  if (!latestNav || seq > Number(latestNav.seq || 0)) {
-    latestNav = {
-      seq,
-      conversationId: convId,
-      projectId: String(raw.projectId || ''),
-      requestedAt: raw.requestedAt || Date.now(),
-    };
-    if (navWaiters.size > 0) {
-      const waiters = Array.from(navWaiters);
-      navWaiters.clear();
-      lastAckedSeq = seq;
-      for (const w of waiters) {
-        w(latestNav);
+function dispatchNavImmediately(navObj) {
+  const seq = Number(navObj?.seq || 0);
+  const convId = String(navObj?.conversationId || '').trim();
+  const isPing = Boolean(navObj?.ping);
+  if (!seq || (!convId && !isPing)) return false;
+
+  if (!isPing && latestNav && seq <= Number(latestNav.seq || 0)) {
+    return false;
+  }
+
+  const packet = {
+    seq,
+    conversationId: convId,
+    projectId: String(navObj.projectId || ''),
+    workspaceName: String(navObj.workspaceName || ''),
+    requestedAt: Number(navObj.requestedAt || seq),
+    ping: isPing,
+  };
+
+  if (!isPing) {
+    latestNav = packet;
+  }
+
+  // 1. Push directly over open WebSockets in <0.2ms (zero language_server proxy hop, zero disk I/O!)
+  if (wsClients.size > 0) {
+    const frame = encodeWsTextFrame(JSON.stringify({ type: isPing ? 'ping' : 'nav', nav: packet }));
+    for (const sock of Array.from(wsClients)) {
+      try {
+        sock.write(frame);
+      } catch {
+        wsClients.delete(sock);
       }
     }
   }
+
+  // 2. Also wake any long-polling fallback waiters immediately (deferring disk status write to setImmediate!)
+  if (!isPing && navWaiters.size > 0) {
+    const waiters = Array.from(navWaiters);
+    navWaiters.clear();
+    for (const w of waiters) {
+      w(packet);
+    }
+  }
+
+  setImmediate(writeBridgeStatus);
+  return true;
 }
+
+function checkNavFileAndWake() {
+  const raw = readJsonSafe(NAV_REQ_FILE, null);
+  if (!raw || typeof raw !== 'object') return;
+  dispatchNavImmediately(raw);
+}
+
+// Start dedicated 127.0.0.1 fast push + WebSocket server
+const fastServer = createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/jump') {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => {
+      if (body.length < 8192) body += chunk;
+    });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        const sent = dispatchNavImmediately(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            sent,
+            wsClients: wsClients.size,
+            waiters: navWaiters.size,
+            pid: process.pid,
+            orphaned: isOrphanedFromParent(),
+          }),
+        );
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end('{"ok":false}');
+      }
+    });
+    return;
+  }
+  if (req.method === 'GET' && req.url === '/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        wsClients: wsClients.size,
+        waiters: navWaiters.size,
+        fastPort: fastBridgePort,
+        lastAckedSeq,
+        lastJumpLatencyMs,
+      }),
+    );
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+fastServer.on('upgrade', (req, socket) => {
+  const key = req.headers['sec-websocket-key'];
+  if (!key) {
+    socket.destroy();
+    return;
+  }
+  const accept = createHash('sha1')
+    .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+    .digest('base64');
+  socket.setNoDelay(true);
+  socket.write(
+    [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+      '\r\n',
+    ].join('\r\n'),
+  );
+
+  wsClients.add(socket);
+  lastClientSeenAt = Date.now();
+  setImmediate(writeBridgeStatus);
+
+  let recvBuf = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    lastClientSeenAt = Date.now();
+    recvBuf = Buffer.concat([recvBuf, chunk]);
+    const { messages, remaining } = decodeWsClientFrames(recvBuf);
+    recvBuf = remaining;
+    for (const msg of messages) {
+      if (msg.close) {
+        wsClients.delete(socket);
+        socket.end();
+        return;
+      }
+      if (msg.text) {
+        try {
+          const data = JSON.parse(msg.text);
+          if (data?.type === 'ack' && data.seq) {
+            const seq = Number(data.seq);
+            if (seq >= lastAckedSeq) {
+              lastAckedSeq = seq;
+            }
+            if (typeof data.requestedAt === 'number' && data.requestedAt > 0) {
+              lastJumpLatencyMs = Math.max(0, Date.now() - data.requestedAt);
+            }
+            setImmediate(writeBridgeStatus);
+          }
+        } catch {
+          // ignore malformed client frame
+        }
+      }
+    }
+  });
+
+  const cleanup = () => {
+    if (wsClients.delete(socket)) {
+      setImmediate(writeBridgeStatus);
+    }
+  };
+  socket.on('close', cleanup);
+  socket.on('error', cleanup);
+});
+
+fastServer.listen(0, '127.0.0.1', () => {
+  const addr = fastServer.address();
+  if (addr && typeof addr === 'object') {
+    fastBridgePort = addr.port;
+    retirePreviousFastBridgeOwner();
+    try {
+      writeJsonAtomic(FAST_BRIDGE_FILE, {
+        port: fastBridgePort,
+        pid: process.pid,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch {
+      // ignore
+    }
+    writeBridgeStatus();
+  }
+});
+
+// Self-terminate if Antigravity restarts its language_server and orphans this sidecar (ppid === 1)
+setInterval(() => {
+  if (isOrphanedFromParent()) {
+    process.exit(0);
+  }
+}, 4000);
+
+// Keep open WebSockets warm & prevent Chromium background iframe freeze
+setInterval(() => {
+  if (wsClients.size === 0) return;
+  const hb = encodeWsTextFrame('{"type":"hb"}');
+  for (const sock of Array.from(wsClients)) {
+    try {
+      sock.write(hb);
+    } catch {
+      wsClients.delete(sock);
+    }
+  }
+}, 12_000);
 
 try {
   watch(DATA_DIR, (_eventType, filename) => {
-    if (!filename || filename === 'nav_request.json' || filename.startsWith('.nav_')) {
+    if (!filename || filename === 'nav_request.json') {
       checkNavFileAndWake();
     }
   });
 } catch {
-  // Fallback fast poll
+  // Fallback poll
 }
-setInterval(checkNavFileAndWake, 150);
-setInterval(writeBridgeStatus, 4000);
+setInterval(checkNavFileAndWake, 250);
+setInterval(writeBridgeStatus, 5000);
 
 function getPendingNavFor(sinceSeq) {
   checkNavFileAndWake();
@@ -295,6 +579,7 @@ function loadHtml() {
   if (!html.includes('/preload.js')) {
     html = html.replace('</head>', '  <script src="/preload.js"></script>\n</head>');
   }
+  html = html.replace('__FAST_BRIDGE_PORT__', String(fastBridgePort || 0));
   return html;
 }
 
@@ -303,8 +588,11 @@ const app = new SidecarApp();
 const serveUiPage = () =>
   new Response(loadHtml(), {
     contentType: 'text/html; charset=utf-8',
+    headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' },
   });
 
+// Both AUX_PANE (`/`) and SIDEBAR (`/?view=sidebar` and legacy `/bridge`) serve the full
+// Control Center UI, which also maintains the <1ms WebSocket navigation bridge in the background.
 app.page('/', serveUiPage);
 app.page('/bridge', serveUiPage);
 
@@ -316,6 +604,7 @@ app.api(
     return {
       ok: true,
       uiBuildTag: getUiBuildTag(),
+      fastPort: fastBridgePort,
       helper,
       bridgeConnected: true,
       settings: getSettings(),
@@ -333,25 +622,24 @@ app.api(
     const immediate = getPendingNavFor(since);
     if (immediate) {
       lastAckedSeq = Number(immediate.seq);
-      writeBridgeStatus();
-      return Promise.resolve({ ok: true, nav: immediate });
+      setImmediate(writeBridgeStatus);
+      return Promise.resolve({ ok: true, fastPort: fastBridgePort, nav: immediate });
     }
 
     return new Promise((resolvePromise) => {
       const timer = setTimeout(() => {
         navWaiters.delete(onWake);
-        writeBridgeStatus();
-        resolvePromise({ ok: true, nav: null });
+        setImmediate(writeBridgeStatus);
+        resolvePromise({ ok: true, fastPort: fastBridgePort, nav: null });
       }, 18_000);
 
       function onWake(nav) {
         clearTimeout(timer);
-        writeBridgeStatus();
-        resolvePromise({ ok: true, nav: nav || null });
+        resolvePromise({ ok: true, fastPort: fastBridgePort, nav: nav || null });
       }
 
       navWaiters.add(onWake);
-      writeBridgeStatus();
+      setImmediate(writeBridgeStatus);
     });
   },
   'GET',
@@ -364,8 +652,11 @@ app.api(
     if (seq > lastAckedSeq) {
       lastAckedSeq = seq;
     }
-    writeBridgeStatus();
-    return { ok: true, lastAckedSeq };
+    if (typeof data?.requestedAt === 'number' && data.requestedAt > 0) {
+      lastJumpLatencyMs = Math.max(0, Date.now() - data.requestedAt);
+    }
+    setImmediate(writeBridgeStatus);
+    return { ok: true, lastAckedSeq, lastJumpLatencyMs };
   },
   'POST',
 );

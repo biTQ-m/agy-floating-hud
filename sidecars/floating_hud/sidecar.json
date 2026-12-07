@@ -17,7 +17,7 @@
         "title": "Floating HUD"
       },
       {
-        "path": "/bridge?v=3",
+        "path": "/?view=sidebar&v=4",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
         "title": "Floating HUD"
       }

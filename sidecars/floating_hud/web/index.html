@@ -239,7 +239,7 @@
     html, body {
       margin: 0 !important;
       padding: 0 !important;
-      min-height: 100%;
+      min-height: 100vh;
       background-color: var(--hud-bg) !important;
       background-image: var(--hud-bg-grad) !important;
       color: var(--hud-text-1) !important;
@@ -255,9 +255,15 @@
     }
 
     .shell {
-      max-width: 1040px;
+      max-width: 1080px;
       margin: 0 auto;
       padding: 18px 18px 34px;
+    }
+
+    @media (min-width: 840px) {
+      .shell {
+        padding: 26px 28px 42px;
+      }
     }
 
     /* --- Compact Top Bar --- */
@@ -1597,43 +1603,143 @@
       toastTimer = setTimeout(() => el.classList.remove('show'), 2000);
     }
 
-    // --- Instant Click-to-Jump Bridge from macOS Floating HUD ---
+    // --- Ultra-Low-Latency (<1ms) WebSocket + Fallback Jump Bridge ---
     let lastHandledSeq = 0;
+    let fastBridgePort = Number('__FAST_BRIDGE_PORT__') || 0;
+    let fastWsConnected = false;
+    let activeFastWs = null;
+    let wsReconnectTimer = null;
+    let consecutiveWsFailures = 0;
 
-    function performJump(nav) {
-      if (!nav || !nav.conversationId) return;
+    if (navigator.locks?.request) {
+      navigator.locks.request('agy_hud_ui_bridge', { mode: 'shared' }, () => new Promise(() => {})).catch(() => {});
+    }
+
+    function performJump(nav, isPing = false) {
+      if (!nav || !nav.seq) return null;
       const seq = Number(nav.seq || 0);
-      if (seq && seq <= lastHandledSeq) return;
+      if (seq && seq <= lastHandledSeq) return null;
       if (seq) lastHandledSeq = seq;
 
-      // Cross-iframe single-execution guard (`/` Aux Pane vs `/bridge` Sidebar)
-      if (seq) {
-        try {
-          const prev = Number(localStorage.getItem('agy_hud_handled_seq') || 0);
-          if (prev >= seq) return;
-          localStorage.setItem('agy_hud_handled_seq', String(seq));
-        } catch {
-          // ignore storage restrictions
+      if (!isPing && !nav.ping && nav.conversationId) {
+        let shouldFire = true;
+        if (seq) {
+          try {
+            const prev = Number(localStorage.getItem('agy_hud_handled_seq') || 0);
+            if (prev >= seq) {
+              shouldFire = false;
+            } else {
+              localStorage.setItem('agy_hud_handled_seq', String(seq));
+            }
+          } catch {
+            // ignore storage restrictions
+          }
+        }
+        if (shouldFire && window.sidecar?.ui?.toggleConversation) {
+          window.sidecar.ui.toggleConversation(nav.conversationId, { openSidePanel: false });
         }
       }
+      return { type: 'ack', seq, requestedAt: Number(nav.requestedAt || seq) };
+    }
 
-      if (window.sidecar?.ui?.toggleConversation) {
-        window.sidecar.ui.toggleConversation(nav.conversationId, { openSidePanel: false });
-      }
-      if (seq) {
-        apiPost('/api/ack-nav', { seq }).catch(() => {});
+    async function discoverFreshBridgePort() {
+      try {
+        const st = await apiGet('/api/state');
+        if (st?.fastPort) {
+          updateFastBridgePort(st.fastPort);
+        }
+      } catch {
+        // ignore transient discovery error
       }
     }
 
+    function connectFastBridgeWs() {
+      clearTimeout(wsReconnectTimer);
+      if (!fastBridgePort) {
+        void discoverFreshBridgePort();
+        return;
+      }
+      if (activeFastWs && (activeFastWs.readyState === WebSocket.OPEN || activeFastWs.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      try {
+        const ws = new WebSocket(`ws://127.0.0.1:${fastBridgePort}/ws`);
+        activeFastWs = ws;
+        ws.onopen = () => {
+          if (activeFastWs === ws) {
+            fastWsConnected = true;
+            consecutiveWsFailures = 0;
+          }
+        };
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'nav' || msg.type === 'ping') {
+              const ack = performJump(msg.nav, msg.type === 'ping');
+              if (ack && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify(ack));
+              }
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+        ws.onclose = () => {
+          if (activeFastWs === ws) {
+            activeFastWs = null;
+            fastWsConnected = false;
+            consecutiveWsFailures += 1;
+            if (consecutiveWsFailures >= 1) {
+              void discoverFreshBridgePort();
+            }
+            wsReconnectTimer = setTimeout(connectFastBridgeWs, 900);
+          }
+        };
+        ws.onerror = () => {
+          if (activeFastWs === ws) fastWsConnected = false;
+        };
+      } catch {
+        fastWsConnected = false;
+      }
+    }
+
+    function updateFastBridgePort(nextPort) {
+      const p = Number(nextPort || 0);
+      if (!p || p === fastBridgePort) return;
+      fastBridgePort = p;
+      if (activeFastWs) {
+        const prev = activeFastWs;
+        activeFastWs = null;
+        fastWsConnected = false;
+        try {
+          prev.close();
+        } catch {
+          // ignore
+        }
+      }
+      connectFastBridgeWs();
+    }
+
     async function runNavBridgeLoop() {
+      connectFastBridgeWs();
       while (true) {
+        if (fastWsConnected) {
+          await new Promise((r) => setTimeout(r, 2500));
+          continue;
+        }
         try {
           const res = await apiGet(`/api/wait-nav?since=${lastHandledSeq}`);
+          if (res?.fastPort) {
+            updateFastBridgePort(res.fastPort);
+          }
           if (res?.nav) {
-            performJump(res.nav);
+            const ack = performJump(res.nav, false);
+            if (ack) {
+              apiPost('/api/ack-nav', ack).catch(() => {});
+            }
           }
         } catch {
-          await new Promise((r) => setTimeout(r, 800));
+          await new Promise((r) => setTimeout(r, 900));
         }
       }
     }
@@ -1783,6 +1889,10 @@
     function render(data) {
       if (!data?.ok) return;
       latestPayload = data;
+
+      if (data.fastPort) {
+        updateFastBridgePort(data.fastPort);
+      }
 
       if (data.uiBuildTag) {
         if (initialUiBuildTag === null) {
@@ -2159,9 +2269,31 @@
       });
     });
 
+    function isSurfaceVisible() {
+      return !document.hidden && window.innerWidth > 0 && window.innerHeight > 0;
+    }
+
+    let wasSurfaceVisible = isSurfaceVisible();
+
     void runNavBridgeLoop();
     void refresh();
-    setInterval(refresh, 1500);
+    setInterval(() => {
+      if (isSurfaceVisible()) {
+        void refresh();
+      }
+    }, 1500);
+    document.addEventListener('visibilitychange', () => {
+      if (isSurfaceVisible()) {
+        void refresh();
+      }
+    });
+    window.addEventListener('resize', () => {
+      const nowVisible = isSurfaceVisible();
+      if (nowVisible && !wasSurfaceVisible) {
+        void refresh();
+      }
+      wasSurfaceVisible = nowVisible;
+    });
   </script>
 </body>
 </html>
