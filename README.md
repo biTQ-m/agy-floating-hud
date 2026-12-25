@@ -73,9 +73,10 @@
 
 ![毫秒级只读状态引擎与 <5ms 双向跳转架构图](docs/assets/architecture-pipeline.png)
 
-- **SQLite WAL 实时只读引擎 (`conversations/<id>.db`)**：以 `SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON` 直接读取 Antigravity 实时会话库与子代理树（自动聚合父子会话进度，避免 `transcript.jsonl` 跨轮次延迟导致状态滞后）。
-- **点击卡片 `<5ms` 精准跳转**：结合 `nonactivatingPanel` 首次点击穿透 (`acceptsFirstMouse`) 与官方 `sidecar_sdk` (`window.sidecar.ui.toggleConversation`) 预热长轮询桥接，点击任意会话卡片立即激活 Antigravity 并切到对应会话标签页。
-- **三端实时联动调控**：支持在 **桌面悬浮窗顶栏图标按钮**、**macOS 顶部状态栏菜单** 与 **Antigravity 右侧 `Floating HUD` 控制面板** 实时同步切换全部外观、形态、动效、不透明度与提示音设置。
+- **SQLite WAL 实时只读引擎 (`conversations/<id>.db` + `~/.codex/state_*.sqlite`)**：以 `SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON` 直接读取 Antigravity 实时会话库与子代理树，同时原生聚合 **OpenAI Codex (Desktop & CLI)** 会话（直读 `~/.codex/state_*.sqlite` + 增量 tail 解析 `rollout-*.jsonl` + `~/.codex/hooks.json` 毫秒级权限/中断 Hook），卡片自动带有 `AGY` / `Codex` 来源徽章，并可在右键菜单与控制面板随时切换 `codexEnabled`。
+- **Context Window 实时水位预警 (`% ctx`)**：直读 Antigravity `steps.metadata`（自动按 Gemini 4 `512K` 自动压缩上限折算，并兼容 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 与 `CHECKPOINT` 归位）及 Codex `token_count` / `model_context_window`（识别 `compacted` 事件自动重置）。卡片角落实时展示 `% ctx` 徽章，超过 `contextWarnPercent`（默认 `75%`）高亮琥珀色/珊瑚橙并在活跃会话首次越阈时弹出 `/compact` 提醒。
+- **点击卡片 `<5ms` 精准跳转**：Antigravity 会话结合 `nonactivatingPanel` 首次点击穿透 (`acceptsFirstMouse`) 与官方 `sidecar_sdk` (`window.sidecar.ui.toggleConversation`) 预热长轮询桥接；Codex 会话直接通过 `codex://threads/<threadId>` 深链（或 CLI 终端窗口兜底）一键跳回目标会话。
+- **三端实时联动调控**：支持在 **桌面悬浮窗顶栏图标按钮**、**macOS 顶部状态栏菜单** 与 **Antigravity 右侧 `Floating HUD` 控制面板** 实时同步切换全部外观、形态、动效、不透明度、Codex 聚合开关与提示音设置。
 
 ---
 
@@ -91,7 +92,8 @@ chmod +x ./install.sh
 常用参数：
 - `./install.sh --rebuild`：强制重新编译并签名 `macos/AgyFloatingHud.app`
 - `./install.sh --copy`：使用复制模式而非软链接安装到 `~/.gemini/config/plugins/agy-floating-hud`
-- `./install.sh --uninstall`：退出悬浮窗进程并移除插件链接
+- `./install.sh --no-codex-hooks`：安装时跳过向 `~/.codex/hooks.json` 注册低延迟 Codex 生命周期 Hook（仍保留只读 SQLite/Rollout 自动追踪）
+- `./install.sh --uninstall`：退出悬浮窗进程、清理 Codex HUD Hook 并移除插件链接
 
 ## 运行单元测试
 

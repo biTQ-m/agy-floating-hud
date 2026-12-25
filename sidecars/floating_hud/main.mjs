@@ -36,6 +36,8 @@ const DEFAULT_SETTINGS = {
   collapsedStyle: 'e05',
   hoverMorph: 'm1',
   hoverDelay: 0.18,
+  codexEnabled: true,
+  contextWarnPercent: 75,
 };
 
 function resolveAppDataDir() {
@@ -112,6 +114,12 @@ function getSettings() {
   } else {
     merged.hoverDelay = Math.min(1.2, Math.max(0.05, Number(merged.hoverDelay.toFixed(2))));
   }
+  if (typeof merged.contextWarnPercent !== 'number' || !Number.isFinite(merged.contextWarnPercent)) {
+    merged.contextWarnPercent = 75;
+  } else {
+    merged.contextWarnPercent =
+      merged.contextWarnPercent <= 0 ? 0 : Math.min(95, Math.max(40, Math.round(merged.contextWarnPercent)));
+  }
   return merged;
 }
 
@@ -123,6 +131,7 @@ function updateSettings(patch) {
   if (typeof patch.pinnedExpanded === 'boolean') next.pinnedExpanded = patch.pinnedExpanded;
   if (typeof patch.soundEnabled === 'boolean') next.soundEnabled = patch.soundEnabled;
   if (typeof patch.autoDimIdle === 'boolean') next.autoDimIdle = patch.autoDimIdle;
+  if (typeof patch.codexEnabled === 'boolean') next.codexEnabled = patch.codexEnabled;
   if (typeof patch.opacity === 'number' && Number.isFinite(patch.opacity)) {
     next.opacity = Math.min(1, Math.max(0.2, Number(patch.opacity.toFixed(2))));
   }
@@ -157,6 +166,10 @@ function updateSettings(patch) {
   }
   if (typeof patch.hoverDelay === 'number' && Number.isFinite(patch.hoverDelay)) {
     next.hoverDelay = Math.min(1.2, Math.max(0.05, Number(patch.hoverDelay.toFixed(2))));
+  }
+  if (typeof patch.contextWarnPercent === 'number' && Number.isFinite(patch.contextWarnPercent)) {
+    next.contextWarnPercent =
+      patch.contextWarnPercent <= 0 ? 0 : Math.min(95, Math.max(40, Math.round(patch.contextWarnPercent)));
   }
   if (typeof patch.clearedCompletedBefore === 'number') {
     next.clearedCompletedBefore = patch.clearedCompletedBefore;
@@ -678,6 +691,30 @@ app.api(
 );
 
 app.api(
+  '/api/open-session',
+  (data) => {
+    const provider = String(data?.provider || '').trim();
+    const rawId = typeof data?.rawId === 'string' ? data.rawId.trim() : '';
+    if (provider !== 'codex' || !/^[A-Za-z0-9_-]{8,128}$/.test(rawId)) {
+      return { ok: false };
+    }
+    if (process.platform === 'darwin') {
+      try {
+        const child = spawn('/usr/bin/open', [`codex://threads/${rawId}`], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+      } catch {
+        return { ok: false };
+      }
+    }
+    return { ok: true };
+  },
+  'POST',
+);
+
+app.api(
   '/api/helper',
   async (data) => {
     const action = data?.action || 'start';
@@ -738,6 +775,30 @@ app.api(
       settings,
       helper: getHelperStatus(),
     };
+  },
+  'POST',
+);
+
+app.api(
+  '/api/open-session',
+  (data) => {
+    const provider = String(data?.provider || '').trim();
+    const rawId = typeof data?.rawId === 'string' ? data.rawId.trim() : '';
+    if (provider !== 'codex' || !/^[A-Za-z0-9_-]{8,128}$/.test(rawId)) {
+      return { ok: false };
+    }
+    if (process.platform === 'darwin') {
+      try {
+        const child = spawn('/usr/bin/open', [`codex://threads/${rawId}`], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+      } catch {
+        return { ok: false };
+      }
+    }
+    return { ok: true };
   },
   'POST',
 );

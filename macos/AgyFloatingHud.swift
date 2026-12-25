@@ -117,6 +117,24 @@ enum SessionPhase: String, Codable, Equatable {
     }
 }
 
+enum ContextPressureLevel: String, Codable, Equatable {
+    case normal
+    case warning
+    case critical
+}
+
+enum SessionProvider: String, Codable, Equatable {
+    case antigravity
+    case codex
+
+    var badgeLabel: String {
+        switch self {
+        case .antigravity: return "AGY"
+        case .codex: return "Codex"
+        }
+    }
+}
+
 struct TaskChecklistStats: Equatable, Codable {
     var done: Int
     var inProgress: Int
@@ -126,10 +144,10 @@ struct TaskChecklistStats: Equatable, Codable {
 }
 
 struct SessionSnapshot: Identifiable, Equatable {
-    var id: String                  // root conversationId
+    var id: String                  // root conversationId (or "codex:<threadId>")
     var shortId: String
     var projectId: String
-    var conversationTitle: String   // Sidebar conversation title from conversation_summaries.db
+    var conversationTitle: String   // Sidebar conversation title from conversation_summaries.db or Codex threads.name
     var workspaceName: String
     var modelShortName: String
     var promptTitle: String
@@ -142,6 +160,46 @@ struct SessionSnapshot: Identifiable, Equatable {
     var turnStartedAt: Date
     var updatedAt: Date
     var completedAt: Date?
+    var provider: SessionProvider = .antigravity
+    var rawId: String = ""
+    var sourceKind: String = ""
+    var contextUsedTokens: Int = 0
+    var contextLimitTokens: Int = 0
+
+    var effectiveRawId: String {
+        rawId.isEmpty ? id : rawId
+    }
+
+    var contextUsagePercent: Int? {
+        guard contextUsedTokens > 0, contextLimitTokens > 0 else { return nil }
+        let pct = Int(round((Double(contextUsedTokens) / Double(contextLimitTokens)) * 100.0))
+        return min(100, max(1, pct))
+    }
+
+    func contextPressure(warnAt: Int) -> ContextPressureLevel {
+        if warnAt <= 0 { return .normal }
+        guard let pct = contextUsagePercent else { return .normal }
+        let critAt = min(98, max(warnAt + 12, 90))
+        if pct >= critAt { return .critical }
+        if pct >= warnAt { return .warning }
+        return .normal
+    }
+
+    static func formatCompactTokens(_ tokens: Int) -> String {
+        if tokens >= 1_000_000 {
+            let m = Double(tokens) / 1_000_000.0
+            return abs(m.rounded() - m) < 0.05 ? "\(Int(m.rounded()))M" : String(format: "%.1fM", m)
+        }
+        if tokens >= 1_000 {
+            return "\(Int(round(Double(tokens) / 1_000.0)))K"
+        }
+        return "\(tokens)"
+    }
+
+    func contextTooltip(warnAt: Int) -> String {
+        let base = "上下文水位 \(Self.formatCompactTokens(contextUsedTokens)) / \(Self.formatCompactTokens(contextLimitTokens)) (\(contextUsagePercent ?? 0)%)"
+        return contextPressure(warnAt: warnAt) == .normal ? base : "\(base) · 建议执行 /compact 压缩上下文"
+    }
 
     /// 1 = 思考, 2 = 执行/待确认, 3 = 回复, 4 = 完成
     var lifecycleStage: Int {
@@ -664,6 +722,17 @@ struct HudSettings: Codable, Equatable {
     var hoverDelay: Double? = nil
     var clearedCompletedBefore: Double? = nil
     var dismissedSessions: [String: Double]? = nil
+    var codexEnabled: Bool? = nil
+    var contextWarnPercent: Int? = nil
+
+    var isCodexEnabled: Bool {
+        codexEnabled ?? true
+    }
+
+    var resolvedContextWarnPercent: Int {
+        guard let raw = contextWarnPercent else { return 75 }
+        return raw <= 0 ? 0 : min(95, max(40, raw))
+    }
 
     var resolvedStyleMode: HudStyleMode {
         HudStyleMode(rawValue: styleMode ?? "") ?? .classic
@@ -700,12 +769,14 @@ enum FlashBanner: Equatable {
     case completed(String)
     case waiting(String)
     case error(String)
+    case highContext(String, Int)
 
     var message: String {
         switch self {
         case .completed(let name): return "✓ \(name) 已完成本轮任务"
         case .waiting(let name): return "⏳ \(name) 正在等待你的确认"
         case .error(let name): return "⚠ \(name) 执行遇到异常"
+        case .highContext(let name, let pct): return "⚡ \(name) 上下文已达 \(pct)% · 建议 /compact"
         }
     }
 
@@ -714,6 +785,7 @@ enum FlashBanner: Equatable {
         case .completed: return Color(red: 0.32, green: 0.84, blue: 0.54)
         case .waiting: return Color(red: 1.00, green: 0.80, blue: 0.30)
         case .error: return Color(red: 1.00, green: 0.42, blue: 0.45)
+        case .highContext: return Color(red: 1.00, green: 0.78, blue: 0.26)
         }
     }
 }
@@ -835,6 +907,7 @@ private struct DBCachedRecord {
     var totalSteps: Int
     var turnToolCount: Int
     var turnToolMix: String
+    var contextUsedTokens: Int
 
     // Immediate running state if status IN (1, 2, 8, 9)
     var immediateActivePhase: SessionPhase?
@@ -916,6 +989,53 @@ private struct CachedTaskMeta {
     var stats: TaskChecklistStats?
 }
 
+private struct CodexThreadRecord {
+    var threadId: String
+    var rolloutPath: String
+    var updatedAtMs: Int64
+    var createdAtMs: Int64
+    var source: String
+    var threadSource: String
+    var originator: String
+    var cwd: String
+    var workspaceName: String
+    var name: String
+    var title: String
+    var preview: String
+    var firstUserMessage: String
+    var model: String
+    var parentThreadId: String
+    var isSubagent: Bool
+    var isGuardian: Bool
+    var subagentLabel: String
+    var hasUserEvent: Bool
+}
+
+private struct CodexRolloutState {
+    var rolloutPath: String
+    var lastReadOffset: UInt64 = 0
+    var lastStatSize: UInt64 = 0
+    var lastStatMtime: TimeInterval = 0
+    var inTurn: Bool = false
+    var turnId: String = ""
+    var turnStartedAt: Date? = nil
+    var completedAt: Date? = nil
+    var lastEventAt: Date? = nil
+    var finishedPhase: SessionPhase = .completed
+    var lastDetail: String = ""
+    var turnToolCount: Int = 0
+    var categoryCounts: [String: Int] = [:]
+    var pendingCalls: [String: String] = [:]
+    var pendingCallNames: [String: String] = [:]
+    var orderedPendingCallIds: [String] = []
+    var lastToolSummary: String = ""
+    var streamingFinalAnswer: Bool = false
+    var taskStats: TaskChecklistStats? = nil
+    var latestUserPrompt: String = ""
+    var contextUsedTokens: Int = 0
+    var contextLimitTokens: Int = 0
+}
+
 // MARK: - View Model & Real-Time SQLite Engine
 
 @MainActor
@@ -946,6 +1066,7 @@ final class HudViewModel: ObservableObject {
     }
 
     let appDataDir: URL
+    let codexDir: URL
     let summariesDBURL: URL
     let conversationsDir: URL
     let brainDir: URL
@@ -972,7 +1093,14 @@ final class HudViewModel: ObservableObject {
     private var summariesOrderedIds: [String] = []
     private var dbCache: [String: DBCachedRecord] = [:]
     private var taskCache: [String: CachedTaskMeta] = [:]
+    private var codexThreadsCacheMtime: TimeInterval = 0
+    private var codexThreadsCacheWalSize: UInt64 = 0
+    private var codexThreadsCache: [CodexThreadRecord] = []
+    private var codexRolloutCache: [String: CodexRolloutState] = [:]
+    private var codexModelWindowsCacheMtime: TimeInterval = 0
+    private var codexModelWindowsCache: [String: Int] = [:]
     private var previousPhases: [String: SessionPhase] = [:]
+    private var alertedHighContextIds: Set<String> = []
     private var hasSeededInitialPhases = false
     private var lastSettingsMtime: Date? = nil
     private var lastChimeAt: Date = .distantPast
@@ -1005,6 +1133,11 @@ final class HudViewModel: ObservableObject {
             base = home.appendingPathComponent(".gemini/antigravity")
         }
         self.appDataDir = base
+        if let codexEnv = ProcessInfo.processInfo.environment["AGY_CODEX_HOME"], !codexEnv.isEmpty {
+            self.codexDir = URL(fileURLWithPath: codexEnv)
+        } else {
+            self.codexDir = home.appendingPathComponent(".codex")
+        }
         self.summariesDBURL = base.appendingPathComponent("conversation_summaries.db")
         self.conversationsDir = base.appendingPathComponent("conversations")
         self.brainDir = base.appendingPathComponent("brain")
@@ -1332,6 +1465,9 @@ final class HudViewModel: ObservableObject {
             var dict: [String: Any] = [
                 "id": s.id,
                 "shortId": s.shortId,
+                "provider": s.provider.rawValue,
+                "rawId": s.effectiveRawId,
+                "sourceKind": s.sourceKind,
                 "projectId": s.projectId,
                 "conversationTitle": s.conversationTitle,
                 "workspaceName": s.workspaceName,
@@ -1345,9 +1481,15 @@ final class HudViewModel: ObservableObject {
                 "turnToolMix": s.turnToolMix,
                 "detailText": s.detailText,
                 "stepCount": s.stepCount,
+                "contextUsedTokens": s.contextUsedTokens,
+                "contextLimitTokens": s.contextLimitTokens,
+                "contextPressure": s.contextPressure(warnAt: settings.resolvedContextWarnPercent).rawValue,
                 "timeBadge": s.primaryTimeBadge(now: checkNow),
                 "updatedAt": isoFormatterWithFrac.string(from: s.updatedAt),
             ]
+            if let pct = s.contextUsagePercent {
+                dict["contextPercent"] = pct
+            }
             if let ts = s.taskStats {
                 dict["taskStats"] = [
                     "done": ts.done,
@@ -1374,6 +1516,8 @@ final class HudViewModel: ObservableObject {
             "collapsedStyle": settings.resolvedCollapsedStyle.rawValue,
             "hoverMorph": settings.resolvedHoverMorph.rawValue,
             "hoverDelay": settings.resolvedHoverDelay,
+            "codexEnabled": settings.isCodexEnabled,
+            "contextWarnPercent": settings.resolvedContextWarnPercent,
             "activeCount": activeCount,
             "totalTracked": sessions.count,
             "sessions": serializedSessions,
@@ -1449,21 +1593,25 @@ final class HudViewModel: ObservableObject {
     }
 
     func jumpToSession(_ session: SessionSnapshot) {
-        // 1. Bring Antigravity to front FIRST (only if hidden or inactive — avoids 9-window repaint storm!)
-        activateAntigravity()
+        if session.provider == .codex {
+            jumpToCodexSession(session)
+        } else {
+            // 1. Bring Antigravity to front FIRST (only if hidden or inactive — avoids 9-window repaint storm!)
+            activateAntigravity()
 
-        // 2. Push <0.3ms loopback jump packet directly to sidecar WebSocket bridge (zero main-thread disk I/O!)
-        if session.id != "demo-preview-session" {
-            let seqMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-            let req: [String: Any] = [
-                "seq": seqMs,
-                "conversationId": session.id,
-                "projectId": session.projectId,
-                "workspaceName": session.workspaceName,
-                "requestedAt": seqMs,
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: req) {
-                pushFastJumpPacket(data)
+            // 2. Push <0.3ms loopback jump packet directly to sidecar WebSocket bridge (zero main-thread disk I/O!)
+            if session.id != "demo-preview-session" {
+                let seqMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+                let req: [String: Any] = [
+                    "seq": seqMs,
+                    "conversationId": session.id,
+                    "projectId": session.projectId,
+                    "workspaceName": session.workspaceName,
+                    "requestedAt": seqMs,
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: req) {
+                    pushFastJumpPacket(data)
+                }
             }
         }
 
@@ -1486,6 +1634,62 @@ final class HudViewModel: ObservableObject {
                 }
                 self.onAlphaChange?()
             }
+        }
+    }
+
+    func activateCodex() {
+        let bundleCandidates = [
+            "com.openai.codex",
+        ]
+        for bid in bundleCandidates {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+            if let app = apps.first {
+                if app.isHidden {
+                    app.unhide()
+                }
+                if !app.isActive {
+                    app.activate()
+                }
+                return
+            }
+        }
+        for path in ["/Applications/ChatGPT.app", "/Applications/Codex.app"] {
+            let appURL = URL(fileURLWithPath: path)
+            if FileManager.default.fileExists(atPath: appURL.path) {
+                NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+                return
+            }
+        }
+    }
+
+    func jumpToCodexSession(_ session: SessionSnapshot) {
+        let rawThreadId = session.effectiveRawId
+        if session.sourceKind == "cli" && NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").isEmpty {
+            let terminalBundles = [
+                "com.orca.app",
+                "com.mitchellh.ghostty",
+                "com.googlecode.iterm2",
+                "dev.warp.Warp-Stable",
+                "com.apple.Terminal",
+            ]
+            for bid in terminalBundles {
+                if let termApp = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+                    if termApp.isHidden {
+                        termApp.unhide()
+                    }
+                    if !termApp.isActive {
+                        termApp.activate()
+                    }
+                    return
+                }
+            }
+        }
+
+        if let deepLink = URL(string: "codex://threads/\(rawThreadId)"),
+           NSWorkspace.shared.urlForApplication(toOpen: deepLink) != nil {
+            NSWorkspace.shared.open(deepLink)
+        } else {
+            activateCodex()
         }
     }
 
@@ -1560,6 +1764,9 @@ final class HudViewModel: ObservableObject {
         watchDirectory(pluginDataDir, isPluginDir: true)
         if FileManager.default.fileExists(atPath: conversationsDir.path) {
             watchDirectory(conversationsDir)
+        }
+        if FileManager.default.fileExists(atPath: codexDir.path) {
+            watchDirectory(codexDir)
         }
 
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -1780,6 +1987,9 @@ final class HudViewModel: ObservableObject {
                     ?? updatedAt)
 
             let taskStats = inspectTaskChecklist(convId: convId, hookEntry: hookEntry)
+            let ctxLimit = rec.contextUsedTokens > 0
+                ? inferAntigravityContextLimit(rawModel: nonEmpty(rec.modelName, rawModel), usedTokens: rec.contextUsedTokens)
+                : 0
 
             built.append(
                 SessionSnapshot(
@@ -1798,10 +2008,18 @@ final class HudViewModel: ObservableObject {
                     taskStats: taskStats,
                     turnStartedAt: turnStart,
                     updatedAt: updatedAt,
-                    completedAt: completedAt
+                    completedAt: completedAt,
+                    provider: .antigravity,
+                    rawId: convId,
+                    sourceKind: "antigravity",
+                    contextUsedTokens: rec.contextUsedTokens,
+                    contextLimitTokens: ctxLimit
                 )
             )
         }
+
+        let codexBuilt = buildCodexSessionSnapshots(hookMap: hookMap, now: checkNow)
+        built.append(contentsOf: codexBuilt)
 
         built.sort { a, b in
             if a.phase.isActive != b.phase.isActive {
@@ -1934,17 +2152,45 @@ final class HudViewModel: ObservableObject {
         }
     }
 
+    private func showFlashBanner(_ banner: FlashBanner) {
+        flashBanner = banner
+        onLayoutChange?()
+        flashClearWorkItem?.cancel()
+        let clearItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.flashBanner = nil
+            self.onLayoutChange?()
+        }
+        flashClearWorkItem = clearItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.8, execute: clearItem)
+    }
+
     private func applyMergedSessions(_ nextSessions: [SessionSnapshot]) {
+        let warnAt = settings.resolvedContextWarnPercent
         if hasSeededInitialPhases {
             for snap in nextSessions {
                 if let prev = previousPhases[snap.id], prev != snap.phase {
                     handlePhaseTransition(session: snap, from: prev, to: snap.phase)
                 }
                 previousPhases[snap.id] = snap.phase
+
+                if warnAt > 0, let pct = snap.contextUsagePercent {
+                    if pct < max(10, warnAt - 8) {
+                        alertedHighContextIds.remove(snap.id)
+                    } else if pct >= warnAt && !alertedHighContextIds.contains(snap.id) {
+                        alertedHighContextIds.insert(snap.id)
+                        if snap.phase.isActive && flashBanner == nil {
+                            showFlashBanner(.highContext(snap.displayTitle, pct))
+                        }
+                    }
+                }
             }
         } else {
             for snap in nextSessions {
                 previousPhases[snap.id] = snap.phase
+                if warnAt > 0, (snap.contextUsagePercent ?? 0) >= warnAt {
+                    alertedHighContextIds.insert(snap.id)
+                }
             }
             hasSeededInitialPhases = true
         }
@@ -1983,16 +2229,7 @@ final class HudViewModel: ObservableObject {
         }
 
         if let banner = banner {
-            flashBanner = banner
-            onLayoutChange?()
-            flashClearWorkItem?.cancel()
-            let clearItem = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.flashBanner = nil
-                self.onLayoutChange?()
-            }
-            flashClearWorkItem = clearItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4.8, execute: clearItem)
+            showFlashBanner(banner)
         }
 
         if settings.soundEnabled, let sName = soundName {
@@ -2440,6 +2677,39 @@ final class HudViewModel: ObservableObject {
             }
         }
 
+        // Extract latest measured context window token count from steps.metadata.f9 (or CHECKPOINT step_type=23)
+        var contextUsedTokens = 0
+        do {
+            var stmt: OpaquePointer? = nil
+            let sql = "SELECT step_type, status, metadata FROM steps WHERE step_type IN (15, 23) AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 8;"
+            if sqlite3_prepare_v2(conn, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
+                defer { sqlite3_finalize(s) }
+                while sqlite3_step(s) == SQLITE_ROW {
+                    let sType = Int(sqlite3_column_int(s, 0))
+                    let sStatus = Int(sqlite3_column_int(s, 1))
+                    guard let metaData = columnBlob(s, col: 2) else { continue }
+                    let mf = ProtoWire.decode(metaData)
+                    guard let f9Raw = ProtoWire.lastBytes(mf, 9) else { continue }
+                    let f9 = ProtoWire.decode(f9Raw)
+                    if sType == 23 && sStatus == 3 {
+                        let summaryOut = max(0, ProtoWire.lastInt(f9, 3) ?? 0)
+                        contextUsedTokens = 36_000 + summaryOut
+                        break
+                    }
+                    if sType == 15 {
+                        let newIn = max(0, ProtoWire.lastInt(f9, 2) ?? 0)
+                        let cacheCreate = max(0, ProtoWire.lastInt(f9, 4) ?? 0)
+                        let cacheRead = max(0, ProtoWire.lastInt(f9, 5) ?? 0)
+                        let total = newIn + cacheRead + cacheCreate
+                        if total > 0 {
+                            contextUsedTokens = total
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
         let record = DBCachedRecord(
             convId: convId,
             effectiveMtime: effectiveMtime,
@@ -2456,6 +2726,7 @@ final class HudViewModel: ObservableObject {
             totalSteps: totalSteps,
             turnToolCount: turnToolCount,
             turnToolMix: turnToolMix,
+            contextUsedTokens: contextUsedTokens,
             immediateActivePhase: immediatePhase,
             immediateActiveDetail: immediateDetail,
             effectiveTailIdx: effectiveTailIdx,
@@ -2602,11 +2873,1207 @@ final class HudViewModel: ObservableObject {
         if let metaRange = text.range(of: "<ADDITIONAL_METADATA>", options: .caseInsensitive) {
             text = String(text[..<metaRange.lowerBound])
         }
+        if let reqRange = text.range(of: "## My request:", options: [.caseInsensitive, .backwards]) {
+            text = String(text[reqRange.upperBound...])
+        }
         let collapsed = text
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
         return String(collapsed.prefix(120))
+    }
+
+    // MARK: - Codex Read-Only SQLite + Incremental Rollout Engine
+
+    private func resolveCodexStateDBURL() -> URL? {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: codexDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        var bestURL: URL? = nil
+        var bestVer = -1
+        for url in entries where url.pathExtension == "sqlite" {
+            let base = url.deletingPathExtension().lastPathComponent
+            guard base.hasPrefix("state_") else { continue }
+            let suffix = String(base.dropFirst("state_".count))
+            if let ver = Int(suffix), ver > bestVer {
+                bestVer = ver
+                bestURL = url
+            }
+        }
+        return bestURL
+    }
+
+    private func parseEpochFlexible(_ anyVal: Any?) -> Date? {
+        let secs: Double
+        if let n = anyVal as? Int {
+            secs = Double(n)
+        } else if let n64 = anyVal as? Int64 {
+            secs = Double(n64)
+        } else if let d = anyVal as? Double {
+            secs = d
+        } else {
+            return nil
+        }
+        guard secs > 1_000_000_000 else { return nil }
+        let normalized = secs > 10_000_000_000 ? (secs / 1000.0) : secs
+        return Date(timeIntervalSince1970: normalized)
+    }
+
+    private func readCodexThreads() -> [CodexThreadRecord] {
+        guard let dbURL = resolveCodexStateDBURL() else {
+            return []
+        }
+
+        var mt: TimeInterval = 0
+        var walSize: UInt64 = 0
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: dbURL.path),
+           let d = attrs[.modificationDate] as? Date {
+            mt = d.timeIntervalSince1970
+        }
+        let walPath = dbURL.path + "-wal"
+        if let walAttrs = try? FileManager.default.attributesOfItem(atPath: walPath) {
+            if let wd = walAttrs[.modificationDate] as? Date {
+                mt = max(mt, wd.timeIntervalSince1970)
+            }
+            if let sz = walAttrs[.size] as? NSNumber {
+                walSize = sz.uint64Value
+            }
+        }
+        if mt > 0 && mt == codexThreadsCacheMtime && walSize == codexThreadsCacheWalSize && !codexThreadsCache.isEmpty {
+            return codexThreadsCache
+        }
+
+        guard let conn = openSQLiteReadOnly(dbURL: dbURL) else {
+            return codexThreadsCache
+        }
+        defer { sqlite3_close(conn) }
+
+        // Probe available columns so older Codex DB schemas degrade gracefully
+        var cols: Set<String> = []
+        var colStmt: OpaquePointer? = nil
+        if sqlite3_prepare_v2(conn, "PRAGMA table_info(threads);", -1, &colStmt, nil) == SQLITE_OK, let cs = colStmt {
+            while sqlite3_step(cs) == SQLITE_ROW {
+                if let ptr = sqlite3_column_text(cs, 1) {
+                    cols.insert(String(cString: ptr))
+                }
+            }
+            sqlite3_finalize(cs)
+        }
+        guard cols.contains("id"), cols.contains("rollout_path") else {
+            return codexThreadsCache
+        }
+
+        var spawnParentByChild: [String: String] = [:]
+        var edgeStmt: OpaquePointer? = nil
+        if sqlite3_prepare_v2(conn, "SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges;", -1, &edgeStmt, nil) == SQLITE_OK,
+           let es = edgeStmt {
+            while sqlite3_step(es) == SQLITE_ROW {
+                if let cPtr = sqlite3_column_text(es, 0),
+                   let pPtr = sqlite3_column_text(es, 1) {
+                    let cId = String(cString: cPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let pId = String(cString: pPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cId.isEmpty && !pId.isEmpty {
+                        spawnParentByChild[cId] = pId
+                    }
+                }
+            }
+            sqlite3_finalize(es)
+        }
+
+        let hasProjectsTable: Bool = {
+            var chk: OpaquePointer? = nil
+            var exists = false
+            if sqlite3_prepare_v2(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects';", -1, &chk, nil) == SQLITE_OK, let s = chk {
+                exists = (sqlite3_step(s) == SQLITE_ROW)
+                sqlite3_finalize(s)
+            }
+            return exists
+        }()
+
+        let updatedExpr = cols.contains("updated_at_ms") ? "COALESCE(t.updated_at_ms, t.updated_at * 1000)" : "t.updated_at * 1000"
+        let createdExpr = cols.contains("created_at_ms") ? "COALESCE(t.created_at_ms, t.created_at * 1000)" : "t.created_at * 1000"
+        let threadSourceExpr = cols.contains("thread_source") ? "COALESCE(t.thread_source, '')" : "''"
+        let originatorExpr = cols.contains("originator") ? "COALESCE(t.originator, '')" : "''"
+        let nameExpr = cols.contains("name") ? "COALESCE(t.name, '')" : "''"
+        let previewExpr = cols.contains("preview") ? "COALESCE(t.preview, '')" : "''"
+        let firstMsgExpr = cols.contains("first_user_message") ? "COALESCE(t.first_user_message, '')" : "''"
+        let modelExpr = cols.contains("model") ? "COALESCE(t.model, '')" : "''"
+        let attachedExpr = cols.contains("attached_thread_parent_id") ? "COALESCE(t.attached_thread_parent_id, '')" : "''"
+        let nickExpr = cols.contains("agent_nickname") ? "COALESCE(t.agent_nickname, '')" : "''"
+        let roleExpr = cols.contains("agent_role") ? "COALESCE(t.agent_role, '')" : "''"
+        let hasUserExpr = cols.contains("has_user_event") ? "COALESCE(t.has_user_event, 0)" : "1"
+        let archivedWhere = cols.contains("archived") ? "WHERE t.archived = 0" : ""
+        let projSelect = (hasProjectsTable && cols.contains("project_id")) ? "COALESCE(p.name, '')" : "''"
+        let projJoin = (hasProjectsTable && cols.contains("project_id")) ? "LEFT JOIN projects p ON p.id = t.project_id" : ""
+
+        let sql = """
+        SELECT t.id, COALESCE(t.rollout_path, ''),
+               \(updatedExpr), \(createdExpr),
+               COALESCE(t.source, ''), \(threadSourceExpr), \(originatorExpr),
+               COALESCE(t.cwd, ''), \(nameExpr), COALESCE(t.title, ''),
+               \(previewExpr), \(firstMsgExpr), \(modelExpr), \(attachedExpr),
+               \(nickExpr), \(roleExpr), \(projSelect), \(hasUserExpr)
+        FROM threads t
+        \(projJoin)
+        \(archivedWhere)
+        ORDER BY \(updatedExpr) DESC
+        LIMIT 45;
+        """
+
+        var stmt: OpaquePointer? = nil
+        guard sqlite3_prepare_v2(conn, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt else {
+            return codexThreadsCache
+        }
+        defer { sqlite3_finalize(s) }
+
+        func colStr(_ idx: Int32) -> String {
+            guard let ptr = sqlite3_column_text(s, idx) else { return "" }
+            return String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        var out: [CodexThreadRecord] = []
+        while sqlite3_step(s) == SQLITE_ROW {
+            let tid = colStr(0)
+            guard !tid.isEmpty else { continue }
+            let rolloutPath = colStr(1)
+            let updatedAtMs = sqlite3_column_int64(s, 2)
+            let createdAtMs = sqlite3_column_int64(s, 3)
+            let source = colStr(4)
+            let threadSource = colStr(5)
+            let originator = colStr(6)
+            let cwd = colStr(7)
+            let name = colStr(8)
+            let title = colStr(9)
+            let preview = colStr(10)
+            let firstUserMessage = colStr(11)
+            let model = colStr(12)
+            var parentThreadId = colStr(13)
+            let agentNick = colStr(14)
+            let agentRole = colStr(15)
+            let projectName = colStr(16)
+            let hasUserEvent = sqlite3_column_int(s, 17) != 0
+
+            if parentThreadId.isEmpty, let edgeParent = spawnParentByChild[tid] {
+                parentThreadId = edgeParent
+            }
+
+            var sourcePathLabel = ""
+            var sourceNick = ""
+            var sourceRole = ""
+            if source.hasPrefix("{"),
+               let d = source.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let sub = obj["subagent"] as? [String: Any],
+               let spawn = sub["thread_spawn"] as? [String: Any] {
+                if parentThreadId.isEmpty, let spParent = spawn["parent_thread_id"] as? String {
+                    parentThreadId = spParent.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if let ap = spawn["agent_path"] as? String, !ap.isEmpty {
+                    sourcePathLabel = URL(fileURLWithPath: ap).lastPathComponent
+                }
+                if let sn = spawn["agent_nickname"] as? String {
+                    sourceNick = sn
+                }
+                if let sr = spawn["agent_role"] as? String {
+                    sourceRole = sr
+                }
+            }
+
+            let isGuardian = (threadSource == "guardian_review") || source.contains("\"guardian\"")
+            let isSubagent = isGuardian || !parentThreadId.isEmpty || threadSource == "subagent" || source.hasPrefix("{\"subagent\"")
+            let subLabel = nonEmpty(agentNick, sourceNick, sourcePathLabel, (agentRole == "default" ? "" : agentRole), (sourceRole == "default" ? "" : sourceRole))
+            let wsName = !projectName.isEmpty
+                ? projectName
+                : (!cwd.isEmpty ? URL(fileURLWithPath: cwd).lastPathComponent : "")
+
+            out.append(
+                CodexThreadRecord(
+                    threadId: tid,
+                    rolloutPath: rolloutPath,
+                    updatedAtMs: updatedAtMs,
+                    createdAtMs: createdAtMs,
+                    source: source,
+                    threadSource: threadSource,
+                    originator: originator,
+                    cwd: cwd,
+                    workspaceName: wsName,
+                    name: name,
+                    title: title,
+                    preview: preview,
+                    firstUserMessage: firstUserMessage,
+                    model: model,
+                    parentThreadId: parentThreadId,
+                    isSubagent: isSubagent,
+                    isGuardian: isGuardian,
+                    subagentLabel: subLabel,
+                    hasUserEvent: hasUserEvent
+                )
+            )
+        }
+
+        codexThreadsCacheMtime = mt
+        codexThreadsCacheWalSize = walSize
+        codexThreadsCache = out
+        return out
+    }
+
+    private func summarizeCodexRolloutCall(name: String, rawInput: String) -> (summary: String, category: String, planStats: TaskChecklistStats?) {
+        var parsed: [String: Any] = [:]
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{"),
+           let d = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            parsed = obj
+        }
+
+        if name == "update_plan", let planItems = parsed["plan"] as? [[String: Any]], !planItems.isEmpty {
+            var done = 0
+            var inProg = 0
+            var currentItem = ""
+            var firstPending = ""
+            for item in planItems {
+                let st = (item["status"] as? String ?? "").lowercased()
+                let step = (item["step"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if st == "completed" {
+                    done += 1
+                } else if st == "in_progress" {
+                    inProg += 1
+                    if currentItem.isEmpty && !step.isEmpty {
+                        currentItem = String(step.prefix(70))
+                    }
+                } else if firstPending.isEmpty && !step.isEmpty {
+                    firstPending = String(step.prefix(70))
+                }
+            }
+            let total = planItems.count
+            let stats = TaskChecklistStats(
+                done: done,
+                inProgress: inProg,
+                total: total,
+                percent: Int(round((Double(done) / Double(total)) * 100.0)),
+                currentItem: currentItem.isEmpty ? firstPending : currentItem
+            )
+            return ("更新执行计划", "工具", stats)
+        }
+
+        switch name {
+        case "exec", "exec_command", "Bash":
+            if trimmed.hasPrefix("store(") || trimmed.hasPrefix("async ") || trimmed.contains("await Promise.allSettled") {
+                return ("执行终端批处理", "终端", nil)
+            }
+            let cmd = ((parsed["cmd"] ?? parsed["command"]) as? String) ?? trimmed
+            let firstLine = cmd.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (firstLine.isEmpty ? "执行终端命令" : "终端: \(String(firstLine.prefix(44)))", "终端", nil)
+
+        case "js":
+            let title = (parsed["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (title.isEmpty ? "运行 JS REPL" : "代码: \(String(title.prefix(44)))", "终端", nil)
+
+        case "apply_patch", "Write", "Edit", "MultiEdit":
+            if let pathVal = (parsed["file_path"] ?? parsed["path"]) as? String, !pathVal.isEmpty {
+                return ("编辑 \(URL(fileURLWithPath: pathVal).lastPathComponent)", "编辑", nil)
+            }
+            for line in trimmed.components(separatedBy: .newlines) {
+                for prefix in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
+                    if line.hasPrefix(prefix) {
+                        let p = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !p.isEmpty {
+                            return ("编辑 \(URL(fileURLWithPath: p).lastPathComponent)", "编辑", nil)
+                        }
+                    }
+                }
+            }
+            return ("修改代码文件", "编辑", nil)
+
+        case "Read", "view_image":
+            if let pathVal = (parsed["file_path"] ?? parsed["path"]) as? String, !pathVal.isEmpty {
+                return ("读取 \(URL(fileURLWithPath: pathVal).lastPathComponent)", "读取", nil)
+            }
+            return (name == "view_image" ? "查看图片" : "读取文件", "读取", nil)
+
+        case "wait":
+            return ("等待子代理完成…", "子代理", nil)
+
+        case "spawn_agent", "send_input", "close_agent":
+            return ("协同子代理", "子代理", nil)
+
+        case "web_search", "WebSearch":
+            let q = (parsed["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (q.isEmpty ? "网页搜索" : "搜索: \(String(q.prefix(38)))", "检索", nil)
+
+        case "request_user_input", "ask_question":
+            return ("等待你回答确认选项…", "工具", nil)
+
+        default:
+            if name.hasPrefix("mcp__") {
+                return ("MCP: \(String(name.dropFirst(5).prefix(40)))", "工具", nil)
+            }
+            return (name.isEmpty ? "调用工具…" : "调用: \(name)", "工具", nil)
+        }
+    }
+
+    private func cleanCodexCommandSummary(_ rawCmd: String) -> String {
+        var s = rawCmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["/bin/zsh -lc ", "/bin/bash -lc ", "zsh -lc ", "bash -lc "] {
+            if s.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
+                    s = String(s.dropFirst().dropLast())
+                }
+                break
+            }
+        }
+        let collapsed = s.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        return String(collapsed.prefix(46))
+    }
+
+    private func extractQuickCodexTimestamp(from head: Data) -> Date? {
+        let key = Data("\"timestamp\":\"".utf8)
+        guard let r = head.range(of: key) else { return nil }
+        let after = r.upperBound
+        guard let endQuote = head[after...].firstIndex(of: 0x22) else { return nil }
+        guard head.distance(from: after, to: endQuote) <= 40,
+              let tsStr = String(data: head[after..<endQuote], encoding: .utf8) else {
+            return nil
+        }
+        return parseISO(tsStr)
+    }
+
+    private func parseAutoCompactOverride(_ raw: String, windowTokens: Int) -> Int? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        let lower = s.lowercased()
+        let unit: Character?
+        let numStr: String
+        if let last = lower.last, (last == "k" || last == "m" || last == "%") {
+            unit = last
+            numStr = String(lower.dropLast())
+        } else {
+            unit = nil
+            numStr = lower
+        }
+        guard let n = Double(numStr), n > 0, n.isFinite else { return nil }
+        let rawTokens: Double
+        switch unit {
+        case "%": rawTokens = windowTokens > 0 ? (Double(windowTokens) * n / 100.0) : 0
+        case "k": rawTokens = n * 1_000.0
+        case "m": rawTokens = n * 1_000_000.0
+        default: rawTokens = n
+        }
+        let tokens = Int(rawTokens.rounded())
+        guard tokens > 0 else { return nil }
+        return windowTokens > 0 ? min(tokens, windowTokens) : tokens
+    }
+
+    private func inferAntigravityContextLimit(rawModel: String, usedTokens: Int) -> Int {
+        let m = rawModel.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseWindow: Int = {
+            if m.contains("gemini-1.5-pro") { return 2_000_000 }
+            if m.contains("gemini") || m.contains("flash") || m.contains("carbon") || m.contains("neon") || m.contains("helium") || m.contains("hydrogen") {
+                return 1_000_000
+            }
+            if m.contains("claude") { return m.contains("-1m") ? 1_000_000 : 200_000 }
+            if m.contains("gpt-4.1") { return 1_000_000 }
+            if m.contains("gpt-5") { return 400_000 }
+            if m.contains("gpt-4o") { return 128_000 }
+            return 200_000
+        }()
+
+        if let envOverride = ProcessInfo.processInfo.environment["AGY_CLI_AUTO_COMPACT_OVERRIDE"],
+           let overrideTokens = parseAutoCompactOverride(envOverride, windowTokens: baseWindow),
+           Double(usedTokens) <= Double(overrideTokens) * 1.10 {
+            return overrideTokens
+        }
+
+        let isGemini4 = m.contains("gemini-4")
+            || m.contains("carbon")
+            || m.contains("neon")
+            || m.contains("helium")
+            || m.contains("hydrogen")
+        if isGemini4 && Double(usedTokens) <= Double(512_000) * 1.10 {
+            return 512_000
+        }
+
+        if usedTokens <= baseWindow {
+            return baseWindow
+        }
+        let tiers = [200_000, 256_000, 400_000, 512_000, 1_000_000, 2_000_000]
+        return tiers.first(where: { usedTokens <= $0 }) ?? 2_000_000
+    }
+
+    private func loadCodexModelWindowsIfNeeded() -> [String: Int] {
+        let cacheURL = codexDir.appendingPathComponent("models_cache.json")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: cacheURL.path),
+              let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
+            return codexModelWindowsCache
+        }
+        if mtime > 0 && mtime == codexModelWindowsCacheMtime && !codexModelWindowsCache.isEmpty {
+            return codexModelWindowsCache
+        }
+        guard let data = try? Data(contentsOf: cacheURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = root["models"] as? [[String: Any]] else {
+            return codexModelWindowsCache
+        }
+        var map: [String: Int] = [:]
+        for item in models {
+            guard let slug = (item["slug"] as? String)?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
+                  !slug.isEmpty,
+                  let rawWin = item["context_window"] as? Int,
+                  rawWin > 0 else {
+                continue
+            }
+            let effPct = (item["effective_context_window_percent"] as? Int) ?? 95
+            let clampedPct = max(50, min(100, effPct))
+            map[slug] = Int(Double(rawWin) * Double(clampedPct) / 100.0)
+        }
+        codexModelWindowsCacheMtime = mtime
+        codexModelWindowsCache = map
+        return map
+    }
+
+    private func inferCodexContextLimit(rawModel: String, usedTokens: Int) -> Int {
+        let windows = loadCodexModelWindowsIfNeeded()
+        let lower = rawModel.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let short = shortenModelName(lower)
+        if let exact = windows[lower] ?? windows[short], exact >= usedTokens {
+            return exact
+        }
+        if lower.contains("6.3") || lower.contains("1m") || usedTokens > 272_000 {
+            return 972_800
+        }
+        return 258_400
+    }
+
+    private func applyCodexRolloutLine(_ rawLineData: Data, into state: inout CodexRolloutState) {
+        var lineData = rawLineData
+        while lineData.last == 0x0D {
+            lineData.removeLast()
+        }
+        guard !lineData.isEmpty else { return }
+
+        // Fast-path: skip JSONSerialization only on noisy world_state lines; parse token_count / token_usage_record / compacted for live context watermarks
+        let head = lineData.prefix(240)
+        if head.range(of: Data("\"world_state\"".utf8)) != nil {
+            if let ld = extractQuickCodexTimestamp(from: head) {
+                state.lastEventAt = maxDate(state.lastEventAt, ld)
+            }
+            return
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+            return
+        }
+
+        let lineDate = parseISO(obj["timestamp"] as? String)
+        if let ld = lineDate {
+            state.lastEventAt = maxDate(state.lastEventAt, ld)
+        }
+
+        let topType = obj["type"] as? String ?? ""
+        let payload = obj["payload"] as? [String: Any] ?? [:]
+
+        func parseCodexUsageTotal(_ usage: [String: Any]?) -> (used: Int, hasZeroReset: Bool) {
+            guard let u = usage else { return (0, false) }
+            let inTok = max(0, (u["input_tokens"] as? Int) ?? Int((u["input_tokens"] as? NSNumber)?.int64Value ?? 0))
+            let outTok = max(0, (u["output_tokens"] as? Int) ?? Int((u["output_tokens"] as? NSNumber)?.int64Value ?? 0))
+            if inTok == 0 && outTok == 0 {
+                return (0, true)
+            }
+            let totalTok = max(0, (u["total_tokens"] as? Int) ?? Int((u["total_tokens"] as? NSNumber)?.int64Value ?? 0))
+            return (totalTok > 0 ? totalTok : (inTok + outTok), false)
+        }
+
+        func recordCompletedSubItemSummary(_ summary: String) {
+            guard !summary.isEmpty else { return }
+            state.lastToolSummary = summary
+            if let lastId = state.orderedPendingCallIds.last {
+                state.pendingCalls[lastId] = summary
+            } else if !state.streamingFinalAnswer {
+                state.lastDetail = "已完成: \(summary)"
+            }
+        }
+
+        if topType == "compacted" {
+            state.contextUsedTokens = 0
+            return
+        }
+
+        if topType == "token_usage_record" {
+            let parsed = parseCodexUsageTotal(payload["usage"] as? [String: Any])
+            if parsed.used > 0 {
+                state.contextUsedTokens = parsed.used
+            }
+            return
+        }
+
+        if topType == "event_msg" {
+            let pt = payload["type"] as? String ?? ""
+            switch pt {
+            case "task_started":
+                state.inTurn = true
+                state.turnId = payload["turn_id"] as? String ?? state.turnId
+                if let win = payload["model_context_window"] as? Int, win > 0 {
+                    state.contextLimitTokens = win
+                }
+                state.turnStartedAt = parseEpochFlexible(payload["started_at"]) ?? lineDate ?? state.lastEventAt
+                state.completedAt = nil
+                state.turnToolCount = 0
+                state.categoryCounts.removeAll(keepingCapacity: true)
+                state.pendingCalls.removeAll(keepingCapacity: true)
+                state.pendingCallNames.removeAll(keepingCapacity: true)
+                state.orderedPendingCallIds.removeAll(keepingCapacity: true)
+                state.lastToolSummary = ""
+                state.streamingFinalAnswer = false
+                state.lastDetail = "收到指令 · Codex 正在思考…"
+
+            case "task_complete":
+                state.inTurn = false
+                state.pendingCalls.removeAll(keepingCapacity: true)
+                state.pendingCallNames.removeAll(keepingCapacity: true)
+                state.orderedPendingCallIds.removeAll(keepingCapacity: true)
+                state.streamingFinalAnswer = false
+                state.completedAt = parseEpochFlexible(payload["completed_at"]) ?? lineDate ?? state.lastEventAt
+                state.finishedPhase = .completed
+                state.lastDetail = "已完成本轮回复"
+
+            case "turn_aborted":
+                state.inTurn = false
+                state.pendingCalls.removeAll(keepingCapacity: true)
+                state.pendingCallNames.removeAll(keepingCapacity: true)
+                state.orderedPendingCallIds.removeAll(keepingCapacity: true)
+                state.streamingFinalAnswer = false
+                state.completedAt = parseEpochFlexible(payload["completed_at"]) ?? lineDate ?? state.lastEventAt
+                let reason = (payload["reason"] as? String ?? "").lowercased()
+                if reason == "interrupted" || reason == "replaced" || reason.isEmpty {
+                    state.finishedPhase = .canceled
+                    state.lastDetail = "用户已中止执行"
+                } else {
+                    state.finishedPhase = .error
+                    state.lastDetail = "执行遇到异常"
+                }
+
+            case "token_count":
+                if let info = payload["info"] as? [String: Any] {
+                    if let win = info["model_context_window"] as? Int, win > 0 {
+                        state.contextLimitTokens = win
+                    }
+                    let parsed = parseCodexUsageTotal(info["last_token_usage"] as? [String: Any])
+                    if parsed.hasZeroReset {
+                        state.contextUsedTokens = 0
+                    } else if parsed.used > 0 {
+                        state.contextUsedTokens = parsed.used
+                    }
+                }
+
+            case "item_completed":
+                guard let item = payload["item"] as? [String: Any] else { break }
+                let itemType = item["type"] as? String ?? ""
+                switch itemType {
+                case "CommandExecution":
+                    if let actions = (item["parsed_cmd"] as? [[String: Any]]) ?? (item["commandActions"] as? [[String: Any]]),
+                       let first = actions.first {
+                        let actType = (first["type"] as? String) ?? ""
+                        if actType == "read",
+                           let p = (first["name"] ?? first["path"]) as? String, !p.isEmpty {
+                            recordCompletedSubItemSummary("读取 \(URL(fileURLWithPath: p).lastPathComponent)")
+                        } else if let c = (first["cmd"] ?? first["command"]) as? String, !c.isEmpty {
+                            let cleaned = cleanCodexCommandSummary(c)
+                            if !cleaned.isEmpty {
+                                recordCompletedSubItemSummary("终端: \(cleaned)")
+                            }
+                        }
+                    } else if let arr = item["command"] as? [String], !arr.isEmpty {
+                        let rawCmd = (arr.count >= 3 && arr[1].contains("c")) ? (arr.last ?? "") : arr.joined(separator: " ")
+                        let cleaned = cleanCodexCommandSummary(rawCmd)
+                        if !cleaned.isEmpty {
+                            recordCompletedSubItemSummary("终端: \(cleaned)")
+                        }
+                    } else if let c = item["command"] as? String, !c.isEmpty {
+                        let cleaned = cleanCodexCommandSummary(c)
+                        if !cleaned.isEmpty {
+                            recordCompletedSubItemSummary("终端: \(cleaned)")
+                        }
+                    }
+                case "FileChange":
+                    if let changeMap = item["changes"] as? [String: Any],
+                       let firstPath = changeMap.keys.sorted().first, !firstPath.isEmpty {
+                        let cleanedPath = firstPath.replacingOccurrences(of: "file://", with: "")
+                        recordCompletedSubItemSummary("编辑 \(URL(fileURLWithPath: cleanedPath).lastPathComponent)")
+                    } else if let changes = item["changes"] as? [[String: Any]], let first = changes.first,
+                              let path = (first["path"] ?? first["filePath"] ?? first["file"]) as? String, !path.isEmpty {
+                        recordCompletedSubItemSummary("编辑 \(URL(fileURLWithPath: path).lastPathComponent)")
+                    } else {
+                        recordCompletedSubItemSummary("编辑代码文件")
+                    }
+                case "ImageView":
+                    let rawPath = (item["path"] as? String ?? "").replacingOccurrences(of: "file://", with: "")
+                    let name = rawPath.isEmpty ? "" : URL(fileURLWithPath: rawPath).lastPathComponent
+                    recordCompletedSubItemSummary(name.isEmpty ? "查看图片" : "查看 \(name)")
+                case "McpToolCall":
+                    let srv = item["server"] as? String ?? ""
+                    let tl = item["tool"] as? String ?? ""
+                    if !tl.isEmpty {
+                        recordCompletedSubItemSummary(srv.isEmpty ? "MCP: \(tl)" : "MCP: \(srv)/\(tl)")
+                    }
+                case "WebSearch":
+                    let q = (item["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    recordCompletedSubItemSummary(q.isEmpty ? "网页搜索" : "搜索: \(String(q.prefix(38)))")
+                case "CollabAgentToolCall":
+                    var nick = ""
+                    if let agents = item["receiver_agents"] as? [[String: Any]],
+                       let firstNick = agents.first?["agent_nickname"] as? String {
+                        nick = firstNick.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    recordCompletedSubItemSummary(nick.isEmpty ? "协同子代理" : "子代理: \(nick)")
+                case "ContextCompaction":
+                    state.contextUsedTokens = 0
+                    if state.pendingCalls.isEmpty && !state.streamingFinalAnswer {
+                        state.lastDetail = "正在压缩上下文…"
+                    }
+                case "Reasoning":
+                    if state.pendingCalls.isEmpty && !state.streamingFinalAnswer {
+                        state.lastDetail = state.lastToolSummary.isEmpty
+                            ? "模型正在深度推理…"
+                            : "推理中 · \(state.lastToolSummary)"
+                    }
+                default:
+                    break
+                }
+            default:
+                break
+            }
+        } else if topType == "response_item" {
+            let pt = payload["type"] as? String ?? ""
+            switch pt {
+            case "custom_tool_call", "function_call":
+                let callId = payload["call_id"] as? String ?? ""
+                let name = payload["name"] as? String ?? ""
+                let rawInput = (payload["input"] as? String) ?? (payload["arguments"] as? String) ?? ""
+                let desc = summarizeCodexRolloutCall(name: name, rawInput: rawInput)
+                if let ps = desc.planStats {
+                    state.taskStats = ps
+                }
+                state.turnToolCount += 1
+                state.categoryCounts[desc.category, default: 0] += 1
+                state.streamingFinalAnswer = false
+                state.lastToolSummary = desc.summary
+                state.lastDetail = desc.summary
+                if !callId.isEmpty {
+                    state.pendingCalls[callId] = desc.summary
+                    state.pendingCallNames[callId] = name
+                    state.orderedPendingCallIds.append(callId)
+                }
+
+            case "custom_tool_call_output", "function_call_output":
+                let callId = payload["call_id"] as? String ?? ""
+                if !callId.isEmpty {
+                    state.pendingCalls.removeValue(forKey: callId)
+                    state.pendingCallNames.removeValue(forKey: callId)
+                    state.orderedPendingCallIds.removeAll { $0 == callId }
+                }
+                if state.pendingCalls.isEmpty {
+                    state.lastDetail = state.lastToolSummary.isEmpty
+                        ? "工具执行完毕 · 继续推理…"
+                        : "已完成: \(state.lastToolSummary)"
+                }
+
+            case "web_search_call":
+                state.turnToolCount += 1
+                state.categoryCounts["检索", default: 0] += 1
+                state.streamingFinalAnswer = false
+                let action = payload["action"] as? [String: Any]
+                let q = (action?["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let summary = q.isEmpty ? "网页搜索" : "搜索: \(String(q.prefix(38)))"
+                state.lastToolSummary = summary
+                state.lastDetail = summary
+
+            case "message":
+                let role = payload["role"] as? String ?? ""
+                let msgPhase = payload["phase"] as? String ?? ""
+                var firstText = ""
+                if let contentArr = payload["content"] as? [[String: Any]] {
+                    for part in contentArr {
+                        if let t = part["text"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            firstText = t
+                            break
+                        }
+                    }
+                }
+                if role == "user" && !firstText.isEmpty {
+                    let cleaned = cleanUserPrompt(firstText)
+                    if !cleaned.isEmpty {
+                        state.latestUserPrompt = cleaned
+                    }
+                } else if role == "assistant" {
+                    if msgPhase == "final_answer" {
+                        state.streamingFinalAnswer = true
+                        state.lastDetail = "正在整理最终回复…"
+                    } else if msgPhase == "commentary" && !firstText.isEmpty {
+                        let collapsed = firstText.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+                        if !collapsed.isEmpty {
+                            state.lastDetail = String(collapsed.prefix(56))
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func consumeCompleteCodexRolloutLines(
+        _ rawData: Data,
+        skipPartialFirstLine: Bool,
+        into state: inout CodexRolloutState
+    ) -> UInt64 {
+        guard let lastNL = rawData.lastIndex(of: 0x0A) else { return 0 }
+        let consumedBytes = rawData.distance(from: rawData.startIndex, to: lastNL) + 1
+        let limitIdx = rawData.index(after: lastNL)
+
+        var lineStart = rawData.startIndex
+        if skipPartialFirstLine {
+            if let fnl = rawData[..<limitIdx].firstIndex(of: 0x0A) {
+                lineStart = rawData.index(after: fnl)
+            } else {
+                return UInt64(consumedBytes)
+            }
+        }
+
+        while lineStart < limitIdx {
+            guard let nl = rawData[lineStart..<limitIdx].firstIndex(of: 0x0A) else { break }
+            if nl > lineStart {
+                applyCodexRolloutLine(Data(rawData[lineStart..<nl]), into: &state)
+            }
+            lineStart = rawData.index(after: nl)
+        }
+        return UInt64(consumedBytes)
+    }
+
+    private func resolveCodexColdStartOffset(
+        fh: FileHandle,
+        fileSize: UInt64
+    ) -> (offset: UInt64, skipFirstPartialLine: Bool) {
+        let defaultWindow: UInt64 = 524_288
+        if fileSize <= defaultWindow {
+            return (0, false)
+        }
+
+        let chunkSize: UInt64 = 524_288
+        let overlap: UInt64 = 512
+        let maxBackwardScan: UInt64 = 33_554_432
+        let minFloor: UInt64 = fileSize > maxBackwardScan ? (fileSize - maxBackwardScan) : 0
+
+        let startMarker = Data("\"task_started\"".utf8)
+        let completeMarker = Data("\"task_complete\"".utf8)
+        let abortMarker = Data("\"turn_aborted\"".utf8)
+        let eventMsgMarker = Data("\"type\":\"event_msg\"".utf8)
+        let tsPrefix = Data("{\"timestamp\":".utf8)
+
+        var cursorEnd = fileSize
+        while cursorEnd > minFloor {
+            let chunkStart = cursorEnd > chunkSize ? max(minFloor, cursorEnd - chunkSize) : 0
+            let readEnd = min(fileSize, cursorEnd + (cursorEnd < fileSize ? overlap : 0))
+            let readLen = Int(readEnd - chunkStart)
+            guard readLen > 0 else { break }
+
+            do {
+                try fh.seek(toOffset: chunkStart)
+            } catch {
+                break
+            }
+            let chunk = fh.readData(ofLength: readLen)
+            if chunk.isEmpty { break }
+
+            var searchUpper = chunk.endIndex
+            while searchUpper > chunk.startIndex {
+                let sRange = chunk.range(of: startMarker, options: .backwards, in: chunk.startIndex..<searchUpper)
+                let cRange = chunk.range(of: completeMarker, options: .backwards, in: chunk.startIndex..<searchUpper)
+                let aRange = chunk.range(of: abortMarker, options: .backwards, in: chunk.startIndex..<searchUpper)
+
+                var bestRange: Range<Data.Index>? = nil
+                var bestIsStart = false
+                if let sr = sRange {
+                    bestRange = sr
+                    bestIsStart = true
+                }
+                if let cr = cRange, bestRange == nil || cr.upperBound > bestRange!.upperBound {
+                    bestRange = cr
+                    bestIsStart = false
+                }
+                if let ar = aRange, bestRange == nil || ar.upperBound > bestRange!.upperBound {
+                    bestRange = ar
+                    bestIsStart = false
+                }
+
+                guard let match = bestRange else { break }
+
+                var lineStartInChunk: Data.Index? = nil
+                if let nlIdx = chunk[chunk.startIndex..<match.lowerBound].lastIndex(of: 0x0A) {
+                    lineStartInChunk = chunk.index(after: nlIdx)
+                } else if chunkStart == 0 {
+                    lineStartInChunk = chunk.startIndex
+                }
+
+                if let ls = lineStartInChunk {
+                    let dist = chunk.distance(from: ls, to: match.lowerBound)
+                    if dist <= 512 {
+                        let prefixSlice = chunk[ls..<match.lowerBound]
+                        if prefixSlice.starts(with: tsPrefix) && prefixSlice.range(of: eventMsgMarker) != nil {
+                            let lineStartAbs = chunkStart + UInt64(chunk.distance(from: chunk.startIndex, to: ls))
+                            if bestIsStart {
+                                return (lineStartAbs, false)
+                            } else {
+                                let defStart = fileSize - defaultWindow
+                                return lineStartAbs < defStart ? (lineStartAbs, false) : (defStart, true)
+                            }
+                        }
+                    }
+                }
+                searchUpper = match.lowerBound
+            }
+
+            if chunkStart <= minFloor { break }
+            cursorEnd = chunkStart
+        }
+
+        return (fileSize - defaultWindow, true)
+    }
+
+    private func inspectCodexRollout(threadId: String, rolloutPath: String) -> CodexRolloutState? {
+        guard !rolloutPath.isEmpty,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: rolloutPath),
+              let sizeNum = attrs[.size] as? NSNumber,
+              let mtimeDate = attrs[.modificationDate] as? Date else {
+            return codexRolloutCache[threadId]
+        }
+
+        let fileSize = sizeNum.uint64Value
+        let mtime = mtimeDate.timeIntervalSince1970
+        let maxIncrementalDelta: UInt64 = 33_554_432
+
+        if var cached = codexRolloutCache[threadId], cached.rolloutPath == rolloutPath {
+            if fileSize == cached.lastStatSize && mtime == cached.lastStatMtime {
+                return cached
+            }
+            if fileSize >= cached.lastReadOffset && (fileSize - cached.lastReadOffset) <= maxIncrementalDelta {
+                if fileSize == cached.lastReadOffset {
+                    cached.lastStatSize = fileSize
+                    cached.lastStatMtime = mtime
+                    codexRolloutCache[threadId] = cached
+                    return cached
+                }
+                if let fh = FileHandle(forReadingAtPath: rolloutPath) {
+                    defer { try? fh.close() }
+                    do {
+                        try fh.seek(toOffset: cached.lastReadOffset)
+                        let newData = fh.readDataToEndOfFile()
+                        let consumed = consumeCompleteCodexRolloutLines(
+                            newData,
+                            skipPartialFirstLine: false,
+                            into: &cached
+                        )
+                        cached.lastReadOffset += consumed
+                        cached.lastStatSize = fileSize
+                        cached.lastStatMtime = mtime
+                        codexRolloutCache[threadId] = cached
+                        return cached
+                    } catch {
+                        // Fall through to cold-start lifecycle scan
+                    }
+                }
+            }
+        }
+
+        guard let fh = FileHandle(forReadingAtPath: rolloutPath) else {
+            return codexRolloutCache[threadId]
+        }
+        defer { try? fh.close() }
+
+        let boundary = resolveCodexColdStartOffset(fh: fh, fileSize: fileSize)
+        do {
+            try fh.seek(toOffset: boundary.offset)
+        } catch {
+            return codexRolloutCache[threadId]
+        }
+        let rawData = fh.readDataToEndOfFile()
+        var state = CodexRolloutState(rolloutPath: rolloutPath)
+        state.lastStatSize = fileSize
+        state.lastStatMtime = mtime
+
+        let consumed = consumeCompleteCodexRolloutLines(
+            rawData,
+            skipPartialFirstLine: boundary.skipFirstPartialLine,
+            into: &state
+        )
+        state.lastReadOffset = boundary.offset + consumed
+
+        codexRolloutCache[threadId] = state
+        return state
+    }
+
+    private func evaluateCodexThreadPhase(
+        thread: CodexThreadRecord,
+        rollout: CodexRolloutState?,
+        hookEntry: [String: Any]?,
+        activeChildren: [(role: String, phase: SessionPhase, detail: String, updatedAt: Date)],
+        now: Date
+    ) -> (phase: SessionPhase, detail: String) {
+        let hookEvent = (hookEntry?["lastEvent"] as? String) ?? ""
+        let hookPhaseStr = (hookEntry?["phase"] as? String) ?? ""
+        let hookDetail = (hookEntry?["detail"] as? String) ?? ""
+        let hookDate = parseISO(hookEntry?["updatedAt"] as? String)
+        let rolloutEventAt = rollout?.lastEventAt ?? Date(timeIntervalSince1970: Double(thread.updatedAtMs) / 1000.0)
+
+        // 1. Immediate hook PermissionRequest (`waiting`) wins whenever hook is fresh
+        if hookPhaseStr == SessionPhase.waiting.rawValue,
+           let hd = hookDate,
+           hd.addingTimeInterval(2.0) >= rolloutEventAt,
+           now.timeIntervalSince(hd) < 900.0 {
+            return (.waiting, hookDetail.isEmpty ? "等待用户授权确认" : hookDetail)
+        }
+
+        // 2. If rollout explicitly ended the turn (or hook Stop/Interrupt happened after rollout)
+        if let r = rollout, !r.inTurn {
+            if let hd = hookDate, hd.timeIntervalSince(rolloutEventAt) > 1.5, now.timeIntervalSince(hd) < 900.0 {
+                if hookEvent == "UserPromptSubmit" {
+                    return (.thinking, hookDetail.isEmpty ? "收到指令 · Codex 正在思考…" : hookDetail)
+                }
+                if hookEvent == "PreToolUse" {
+                    return (.runningTool, hookDetail.isEmpty ? "执行工具中…" : hookDetail)
+                }
+            }
+            if !activeChildren.isEmpty {
+                let first = activeChildren[0]
+                return (.runningTool, activeChildren.count > 1 ? "\(activeChildren.count) 个子代理运行中 · \(first.role)" : "子代理 (\(first.role)): \(first.detail)")
+            }
+            return (r.finishedPhase, r.lastDetail.isEmpty ? r.finishedPhase.badgeText : r.lastDetail)
+        }
+
+        // 3. Active turn in rollout (or fresh hook event before rollout flush)
+        let hookIsNewer = hookDate.map { $0.addingTimeInterval(2.0) >= rolloutEventAt } ?? false
+        if hookIsNewer && (hookEvent == "Stop" || hookEvent == "Interrupt") {
+            let p: SessionPhase = hookEvent == "Interrupt" ? .canceled : .completed
+            return (p, hookDetail.isEmpty ? p.badgeText : hookDetail)
+        }
+
+        if let r = rollout, r.inTurn {
+            let ageSinceActivity = max(0, now.timeIntervalSince(rolloutEventAt))
+            if ageSinceActivity >= 900.0 {
+                return (.canceled, "会话已超时停止")
+            }
+            if !activeChildren.isEmpty {
+                if let waitingChild = activeChildren.first(where: { $0.phase == .waiting }) {
+                    return (.waiting, "子代理待确认: \(waitingChild.role)")
+                }
+                let first = activeChildren[0]
+                if activeChildren.count > 1 {
+                    return (.runningTool, "\(activeChildren.count) 个子代理运行中 · \(first.role)")
+                }
+                return (.runningTool, "子代理 (\(first.role)): \(first.detail)")
+            }
+            if let lastPendingId = r.orderedPendingCallIds.last,
+               let callSummary = r.pendingCalls[lastPendingId] {
+                if let toolName = r.pendingCallNames[lastPendingId],
+                   toolName == "request_user_input" || toolName == "ask_question" {
+                    return (.waiting, callSummary)
+                }
+                if hookIsNewer && hookPhaseStr == SessionPhase.waiting.rawValue {
+                    return (.waiting, hookDetail.isEmpty ? "待确认: \(callSummary)" : hookDetail)
+                }
+                return (.runningTool, callSummary)
+            }
+            if hookIsNewer && hookEvent == "PreToolUse" && !hookDetail.isEmpty {
+                return (.runningTool, hookDetail)
+            }
+            if r.streamingFinalAnswer {
+                return (.streaming, r.lastDetail.isEmpty ? "正在整理最终回复…" : r.lastDetail)
+            }
+            return (.thinking, r.lastDetail.isEmpty ? "Codex 正在思考…" : r.lastDetail)
+        }
+
+        // 4. Fallback when rollout file is unavailable
+        if let hd = hookDate, now.timeIntervalSince(hd) < 900.0,
+           let parsedPhase = SessionPhase(rawValue: hookPhaseStr), parsedPhase.isActive {
+            return (parsedPhase, hookDetail.isEmpty ? parsedPhase.badgeText : hookDetail)
+        }
+        return (.completed, "已完成本轮回复")
+    }
+
+    private func buildCodexSessionSnapshots(hookMap: [String: [String: Any]], now: Date) -> [SessionSnapshot] {
+        guard settings.isCodexEnabled else { return [] }
+        let threads = readCodexThreads()
+        if threads.isEmpty && !hookMap.keys.contains(where: { $0.hasPrefix("codex:") }) {
+            return []
+        }
+
+        var activeSubagentsByParent: [String: [(role: String, phase: SessionPhase, detail: String, updatedAt: Date)]] = [:]
+        for thread in threads where thread.isSubagent && !thread.isGuardian && !thread.parentThreadId.isEmpty {
+            let key = "codex:\(thread.threadId)"
+            let rollout = inspectCodexRollout(threadId: thread.threadId, rolloutPath: thread.rolloutPath)
+            let hookEntry = hookMap[key]
+            let st = evaluateCodexThreadPhase(
+                thread: thread,
+                rollout: rollout,
+                hookEntry: hookEntry,
+                activeChildren: [],
+                now: now
+            )
+            if st.phase.isActive {
+                let role = thread.subagentLabel.isEmpty ? "子代理" : thread.subagentLabel
+                let up = maxDate(rollout?.lastEventAt, Date(timeIntervalSince1970: Double(thread.updatedAtMs) / 1000.0)) ?? now
+                activeSubagentsByParent[thread.parentThreadId, default: []].append(
+                    (role: role, phase: st.phase, detail: st.detail, updatedAt: up)
+                )
+            }
+        }
+
+        var out: [SessionSnapshot] = []
+        var seenThreadIds: Set<String> = []
+        let orderedCats = ["编辑", "终端", "子代理", "读取", "检索", "工具"]
+
+        for thread in threads where !thread.isSubagent {
+            seenThreadIds.insert(thread.threadId)
+            let key = "codex:\(thread.threadId)"
+            let hookEntry = hookMap[key]
+            if !thread.hasUserEvent && thread.name.isEmpty && thread.preview.isEmpty && hookEntry == nil {
+                continue
+            }
+
+            let rollout = inspectCodexRollout(threadId: thread.threadId, rolloutPath: thread.rolloutPath)
+            let children = activeSubagentsByParent[thread.threadId] ?? []
+            let resolved = evaluateCodexThreadPhase(
+                thread: thread,
+                rollout: rollout,
+                hookEntry: hookEntry,
+                activeChildren: children,
+                now: now
+            )
+
+            let dbUpdated = Date(timeIntervalSince1970: Double(thread.updatedAtMs) / 1000.0)
+            let hookUpdated = parseISO(hookEntry?["updatedAt"] as? String)
+            let baseUpdated = maxDate(maxDate(rollout?.lastEventAt, dbUpdated), hookUpdated) ?? dbUpdated
+            let childLatest = children.map(\.updatedAt).max()
+            let updatedAt = maxDate(baseUpdated, childLatest) ?? baseUpdated
+
+            if !resolved.phase.isActive {
+                let updatedTs = updatedAt.timeIntervalSince1970
+                if let clearAllCutoff = settings.clearedCompletedBefore, updatedTs <= clearAllCutoff + 1.5 {
+                    continue
+                }
+                if let singleCutoff = settings.dismissedSessions?[key], updatedTs <= singleCutoff + 1.5 {
+                    continue
+                }
+            }
+
+            let convTitle = nonEmpty(
+                thread.name,
+                cleanUserPrompt(thread.title),
+                cleanUserPrompt(thread.preview)
+            )
+            let promptTitle = nonEmpty(
+                rollout?.latestUserPrompt,
+                cleanUserPrompt(thread.firstUserMessage),
+                hookEntry?["lastUserInput"] as? String
+            )
+            let modelShort = shortenModelName(nonEmpty(hookEntry?["modelName"] as? String, thread.model))
+
+            let turnStart = rollout?.turnStartedAt
+                ?? parseISO(hookEntry?["turnStartedAt"] as? String)
+                ?? Date(timeIntervalSince1970: Double(thread.createdAtMs) / 1000.0)
+            let completedAt: Date? = resolved.phase.isActive
+                ? nil
+                : (rollout?.completedAt ?? parseISO(hookEntry?["completedAt"] as? String) ?? updatedAt)
+
+            let counts = rollout?.categoryCounts ?? [:]
+            let rankedCats = orderedCats
+                .enumerated()
+                .compactMap { (rank, cat) -> (key: String, count: Int, rank: Int)? in
+                    guard let c = counts[cat], c > 0 else { return nil }
+                    return (cat, c, rank)
+                }
+                .sorted { a, b in
+                    if a.count != b.count { return a.count > b.count }
+                    return a.rank < b.rank
+                }
+            let toolMix = rankedCats.prefix(2).map { "\($0.key) \($0.count)" }.joined(separator: " · ")
+            let ctxUsed = rollout?.contextUsedTokens ?? 0
+            let rawWin = rollout?.contextLimitTokens ?? 0
+            let ctxLimit = ctxUsed > 0
+                ? (rawWin > 0 ? rawWin : inferCodexContextLimit(rawModel: nonEmpty(thread.model, hookEntry?["modelName"] as? String), usedTokens: ctxUsed))
+                : 0
+
+            out.append(
+                SessionSnapshot(
+                    id: key,
+                    shortId: String(thread.threadId.suffix(8)),
+                    projectId: "",
+                    conversationTitle: convTitle,
+                    workspaceName: thread.workspaceName,
+                    modelShortName: modelShort,
+                    promptTitle: promptTitle,
+                    phase: resolved.phase,
+                    detailText: resolved.detail,
+                    stepCount: rollout?.turnToolCount ?? 0,
+                    turnToolCount: (rollout?.turnToolCount ?? 0) + children.count,
+                    turnToolMix: toolMix,
+                    taskStats: rollout?.taskStats,
+                    turnStartedAt: turnStart,
+                    updatedAt: updatedAt,
+                    completedAt: completedAt,
+                    provider: .codex,
+                    rawId: thread.threadId,
+                    sourceKind: thread.source,
+                    contextUsedTokens: ctxUsed,
+                    contextLimitTokens: ctxLimit
+                )
+            )
+        }
+
+        // Brand-new CLI/Desktop sessions captured by hook before state_*.sqlite WAL flush
+        for (key, hookEntry) in hookMap where key.hasPrefix("codex:") {
+            let rawId = (hookEntry["rawId"] as? String) ?? String(key.dropFirst("codex:".count))
+            guard !rawId.isEmpty, !seenThreadIds.contains(rawId) else { continue }
+            guard let hd = parseISO(hookEntry["updatedAt"] as? String), now.timeIntervalSince(hd) < 120.0 else { continue }
+            let phaseStr = (hookEntry["phase"] as? String) ?? "thinking"
+            let phase = SessionPhase(rawValue: phaseStr) ?? .thinking
+            guard phase.isActive else { continue }
+            let detail = (hookEntry["detail"] as? String) ?? phase.badgeText
+            let wsName = nonEmpty(
+                hookEntry["workspaceName"] as? String,
+                extractWorkspaceName(from: hookEntry["workspacePaths"], cwd: hookEntry["cwd"] as? String)
+            )
+            let turnStart = parseISO(hookEntry["turnStartedAt"] as? String) ?? hd
+            out.append(
+                SessionSnapshot(
+                    id: key,
+                    shortId: String(rawId.suffix(8)),
+                    projectId: "",
+                    conversationTitle: "",
+                    workspaceName: wsName,
+                    modelShortName: shortenModelName((hookEntry["modelName"] as? String) ?? ""),
+                    promptTitle: (hookEntry["lastUserInput"] as? String) ?? "",
+                    phase: phase,
+                    detailText: detail,
+                    stepCount: 0,
+                    turnToolCount: 0,
+                    turnToolMix: "",
+                    taskStats: nil,
+                    turnStartedAt: turnStart,
+                    updatedAt: hd,
+                    completedAt: nil,
+                    provider: .codex,
+                    rawId: rawId,
+                    sourceKind: "cli"
+                )
+            )
+        }
+
+        return out
     }
 
     // MARK: - Auxiliary JSON & Checklist Readers
@@ -4063,7 +5530,7 @@ struct NotchExpandedIslandView: View {
             } else {
                 // Non-Notch Display Top Header
                 HStack(spacing: 6) {
-                    Text("Antigravity")
+                    Text(vm.settings.isCodexEnabled ? "AGY · Codex" : "Antigravity")
                         .font(.system(size: 12.5, weight: .bold))
                         .foregroundColor(.white)
                     Text(vm.activeCount > 0 ? "\(vm.activeCount) 活跃" : "全部就绪")
@@ -4124,6 +5591,8 @@ struct NotchExpandedIslandView: View {
                             session: session,
                             theme: .cosmos,
                             styleMode: .classic,
+                            showProviderBadge: vm.settings.isCodexEnabled || session.provider == .codex,
+                            contextWarnPercent: vm.settings.resolvedContextWarnPercent,
                             now: vm.now,
                             pulseTick: vm.pulseTick,
                             isJumping: vm.jumpingSessionId == session.id,
@@ -4947,7 +6416,7 @@ private struct AnimatableNotchIslandStage<GlyphView: View, ActionButtons: View, 
                             }
                             .overlay {
                                 HStack(spacing: 6) {
-                                    Text("Antigravity")
+                                    Text(vm.settings.isCodexEnabled ? "AGY · Codex" : "Antigravity")
                                         .font(.system(size: 12.5, weight: .bold))
                                         .foregroundColor(.white)
                                     Text(activeCount > 0 ? "\(activeCount) 活跃" : "全部就绪")
@@ -5087,6 +6556,8 @@ struct UnifiedNotchDynamicIslandView: View {
                             session: session,
                             theme: .cosmos,
                             styleMode: .classic,
+                            showProviderBadge: vm.settings.isCodexEnabled || session.provider == .codex,
+                            contextWarnPercent: vm.settings.resolvedContextWarnPercent,
                             now: vm.now,
                             pulseTick: vm.pulseTick,
                             isJumping: vm.jumpingSessionId == session.id,
@@ -5799,6 +7270,92 @@ struct HudRootView: View {
     }
 }
 
+struct ProviderMicroBadge: View {
+    let provider: SessionProvider
+    var isLight: Bool = false
+
+    var body: some View {
+        let fg: Color = {
+            switch provider {
+            case .antigravity:
+                return isLight ? Color(red: 0.12, green: 0.42, blue: 0.88) : Color(red: 0.48, green: 0.78, blue: 1.00)
+            case .codex:
+                return isLight ? Color(red: 0.44, green: 0.24, blue: 0.86) : Color(red: 0.75, green: 0.64, blue: 1.00)
+            }
+        }()
+
+        Text(provider.badgeLabel)
+            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+            .foregroundColor(fg)
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1.5)
+            .background(fg.opacity(isLight ? 0.13 : 0.17))
+            .overlay(
+                Capsule().strokeBorder(fg.opacity(0.32), lineWidth: 0.6)
+            )
+            .clipShape(Capsule())
+            .fixedSize()
+    }
+}
+
+struct ContextUsagePill: View {
+    let session: SessionSnapshot
+    let warnAt: Int
+    var isLight: Bool = false
+    var compact: Bool = false
+    let tertiaryColor: Color
+
+    var body: some View {
+        if warnAt > 0, let pct = session.contextUsagePercent {
+            let pressure = session.contextPressure(warnAt: warnAt)
+            let labelText = compact ? "\(pct)%" : "\(pct)% ctx"
+
+            Group {
+                switch pressure {
+                case .normal:
+                    Text(labelText)
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(tertiaryColor.opacity(0.88))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(isLight ? 0.05 : 0.07))
+                        .clipShape(Capsule())
+                case .warning:
+                    let fg = isLight ? Color(red: 0.68, green: 0.34, blue: 0.02) : Color(red: 1.00, green: 0.82, blue: 0.30)
+                    HStack(spacing: 2.5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 7.5, weight: .bold))
+                        Text(labelText)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundColor(fg)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(fg.opacity(isLight ? 0.14 : 0.18))
+                    .overlay(Capsule().strokeBorder(fg.opacity(0.48), lineWidth: 0.6))
+                    .clipShape(Capsule())
+                case .critical:
+                    let fg = isLight ? Color(red: 0.80, green: 0.18, blue: 0.12) : Color(red: 1.00, green: 0.54, blue: 0.32)
+                    HStack(spacing: 2.5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 7.5, weight: .bold))
+                        Text(labelText)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundColor(fg)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(fg.opacity(isLight ? 0.16 : 0.22))
+                    .overlay(Capsule().strokeBorder(fg.opacity(0.58), lineWidth: 0.6))
+                    .clipShape(Capsule())
+                }
+            }
+            .fixedSize()
+            .help(session.contextTooltip(warnAt: warnAt))
+        }
+    }
+}
+
 struct CollapsedCapsuleView: View {
     @ObservedObject var vm: HudViewModel
     let theme: HudTheme
@@ -5843,7 +7400,10 @@ struct CollapsedCapsuleView: View {
                     }()
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
+                            if vm.settings.isCodexEnabled || s.provider == .codex {
+                                ProviderMicroBadge(provider: s.provider, isLight: theme.isLight)
+                            }
                             Text(s.primaryTitle)
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(theme.primaryText)
@@ -5883,6 +7443,14 @@ struct CollapsedCapsuleView: View {
                                         .clipShape(Capsule())
                                 }
 
+                                ContextUsagePill(
+                                    session: s,
+                                    warnAt: vm.settings.resolvedContextWarnPercent,
+                                    isLight: theme.isLight,
+                                    compact: true,
+                                    tertiaryColor: theme.tertiaryText
+                                )
+
                                 Text(s.primaryTimeBadge(now: vm.now))
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                     .foregroundColor(theme.tertiaryText)
@@ -5891,7 +7459,7 @@ struct CollapsedCapsuleView: View {
                         }
                     }
                 } else {
-                    Text("Antigravity · 待命")
+                    Text(vm.settings.isCodexEnabled ? "AGY · Codex · 待命" : "Antigravity · 待命")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.secondaryText)
                     Spacer(minLength: 4)
@@ -6132,6 +7700,8 @@ struct FramelessExpandedHudView: View {
                         theme: theme,
                         styleMode: .frameless,
                         isStandaloneFloating: true,
+                        showProviderBadge: vm.settings.isCodexEnabled || session.provider == .codex,
+                        contextWarnPercent: vm.settings.resolvedContextWarnPercent,
                         blurAlpha: blurAlpha,
                         tintAlpha: tintAlpha,
                         now: vm.now,
@@ -6204,7 +7774,7 @@ struct ExpandedHudView: View {
         VStack(alignment: .leading, spacing: 0) {
             // Clean Glass Header
             HStack(spacing: 6) {
-                Text("Antigravity")
+                Text(vm.settings.isCodexEnabled ? "AGY · Codex" : "Antigravity")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundColor(theme.primaryText)
 
@@ -6317,6 +7887,8 @@ struct ExpandedHudView: View {
                             session: session,
                             theme: theme,
                             styleMode: styleMode,
+                            showProviderBadge: vm.settings.isCodexEnabled || session.provider == .codex,
+                            contextWarnPercent: vm.settings.resolvedContextWarnPercent,
                             now: vm.now,
                             pulseTick: vm.pulseTick,
                             isJumping: vm.jumpingSessionId == session.id,
@@ -6360,6 +7932,8 @@ struct SessionCardRow: View {
     let theme: HudTheme
     var styleMode: HudStyleMode = .classic
     var isStandaloneFloating: Bool = false
+    var showProviderBadge: Bool = false
+    var contextWarnPercent: Int = 75
     var blurAlpha: Double = 0.9
     var tintAlpha: Double = 0.8
     let now: Date
@@ -6425,8 +7999,12 @@ struct SessionCardRow: View {
                         }()
 
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 7) {
+                            HStack(spacing: 6) {
                                 SessionStatusGlyph(phase: session.phase, theme: theme, styleMode: styleMode, pulseTick: pulseTick)
+
+                                if showProviderBadge {
+                                    ProviderMicroBadge(provider: session.provider, isLight: theme.isLight)
+                                }
 
                                 Text(session.primaryTitle)
                                     .font(.system(size: 12.5, weight: .semibold))
@@ -6465,22 +8043,37 @@ struct SessionCardRow: View {
 
                                 Spacer(minLength: 6)
 
-                                Text(session.primaryTimeBadge(now: now))
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundColor(
-                                        styleMode == .aurora
+                                HStack(spacing: 5) {
+                                    ContextUsagePill(
+                                        session: session,
+                                        warnAt: contextWarnPercent,
+                                        isLight: theme.isLight,
+                                        tertiaryColor: styleMode == .aurora
                                             ? Color(red: 0.65, green: 0.95, blue: 0.84)
                                             : theme.tertiaryText
                                     )
-                                    .fixedSize()
+
+                                    Text(session.primaryTimeBadge(now: now))
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .foregroundColor(
+                                            styleMode == .aurora
+                                                ? Color(red: 0.65, green: 0.95, blue: 0.84)
+                                                : theme.tertiaryText
+                                        )
+                                }
+                                .fixedSize()
                             }
                             .padding(.leading, 25)
                         }
                         .padding(.horizontal, isStandaloneFloating ? 13 : 11)
                         .padding(.vertical, 10)
                     } else {
-                        HStack(spacing: 9) {
+                        HStack(spacing: 7) {
                             SessionStatusGlyph(phase: session.phase, theme: theme, styleMode: styleMode, pulseTick: pulseTick)
+
+                            if showProviderBadge {
+                                ProviderMicroBadge(provider: session.provider, isLight: theme.isLight)
+                            }
 
                             Text(session.primaryTitle)
                                 .font(.system(size: 12, weight: .medium))
@@ -6490,11 +8083,20 @@ struct SessionCardRow: View {
 
                             Spacer(minLength: 6)
 
-                            Text(session.primaryTimeBadge(now: now))
-                                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                                .foregroundColor(theme.tertiaryText)
-                                .fixedSize()
-                                .padding(.trailing, onDismiss != nil ? 20 : 0)
+                            HStack(spacing: 5) {
+                                ContextUsagePill(
+                                    session: session,
+                                    warnAt: contextWarnPercent,
+                                    isLight: theme.isLight,
+                                    tertiaryColor: theme.tertiaryText
+                                )
+
+                                Text(session.primaryTimeBadge(now: now))
+                                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                                    .foregroundColor(theme.tertiaryText)
+                            }
+                            .fixedSize()
+                            .padding(.trailing, onDismiss != nil ? 20 : 0)
                         }
                         .padding(.horizontal, isStandaloneFloating ? 13 : 11)
                         .padding(.vertical, 8.5)
@@ -7142,6 +8744,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleDim.state = vm.settings.autoDimIdle ? .on : .off
         menu.addItem(toggleDim)
 
+        let toggleCodex = NSMenuItem(
+            title: "聚合 Codex 会话进度",
+            action: #selector(toggleCodexEnabled),
+            keyEquivalent: ""
+        )
+        toggleCodex.target = self
+        toggleCodex.state = vm.settings.isCodexEnabled ? .on : .off
+        menu.addItem(toggleCodex)
+
+        let ctxWarn = vm.settings.resolvedContextWarnPercent
+        let ctxMenu = NSMenu()
+        let ctxPresets: [(pct: Int, title: String)] = [
+            (65, "65% · 积极提醒 (/compact)"),
+            (75, "75% · 默认推荐 (/compact)"),
+            (85, "85% · 宽松阈值"),
+        ]
+        for cp in ctxPresets {
+            let item = NSMenuItem(title: cp.title, action: #selector(selectContextWarnPercent(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = cp.pct
+            item.state = (ctxWarn == cp.pct) ? .on : .off
+            ctxMenu.addItem(item)
+        }
+        ctxMenu.addItem(.separator())
+        let disableCtxItem = NSMenuItem(title: "关闭上下文水位显示", action: #selector(selectContextWarnPercent(_:)), keyEquivalent: "")
+        disableCtxItem.target = self
+        disableCtxItem.representedObject = 0
+        disableCtxItem.state = (ctxWarn == 0) ? .on : .off
+        ctxMenu.addItem(disableCtxItem)
+        let warnLabel = ctxWarn > 0 ? "\(ctxWarn)%" : "已关闭"
+        let ctxParent = NSMenuItem(title: "上下文水位预警（\(warnLabel)）", action: nil, keyEquivalent: "")
+        ctxParent.submenu = ctxMenu
+        menu.addItem(ctxParent)
+
         let styleMenu = NSMenu()
         for s in HudStyleMode.allCases {
             let item = NSMenuItem(title: s.displayName, action: #selector(selectStyleMode(_:)), keyEquivalent: "")
@@ -7297,6 +8933,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openAgy.target = self
         menu.addItem(openAgy)
 
+        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") != nil {
+            let openCodex = NSMenuItem(
+                title: "切回 Codex 主窗口",
+                action: #selector(openCodexWindow),
+                keyEquivalent: ""
+            )
+            openCodex.target = self
+            menu.addItem(openCodex)
+        }
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
@@ -7322,6 +8968,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleAutoDim() {
         vm.updateSettings { $0.autoDimIdle.toggle() }
+    }
+
+    @objc private func toggleCodexEnabled() {
+        vm.updateSettings { $0.codexEnabled = !($0.codexEnabled ?? true) }
+        vm.refreshAll()
+    }
+
+    @objc private func selectContextWarnPercent(_ sender: NSMenuItem) {
+        guard let pct = sender.representedObject as? Int else { return }
+        vm.updateSettings { $0.contextWarnPercent = pct }
+        vm.writeHelperStatus()
     }
 
     @objc private func selectStyleMode(_ sender: NSMenuItem) {
@@ -7391,6 +9048,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openAntigravityWindow() {
         vm.activateAntigravity()
+    }
+
+    @objc private func openCodexWindow() {
+        vm.activateCodex()
     }
 
     @objc private func quitApp() {

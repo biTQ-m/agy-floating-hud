@@ -31,11 +31,15 @@ The native macOS helper (`AgyFloatingHud.app`) watches `~/.gemini/antigravity/pl
   "styleMode": "classic",
   "theme": "cosmos",
   "collapsedStyle": "e05",
-  "hoverMorph": "m1"
+  "hoverMorph": "m1",
+  "codexEnabled": true,
+  "contextWarnPercent": 75
 }
 ```
 
 Supported options:
+- `codexEnabled`: Boolean (`true` by default). Aggregates **OpenAI Codex (Desktop & CLI)** sessions alongside Antigravity using read-only `~/.codex/state_*.sqlite` + incremental `rollout-*.jsonl` tailing + optional `~/.codex/hooks.json` hooks, with `AGY`/`Codex` badges and `codex://threads/<id>` click-to-jump.
+- `contextWarnPercent`: Integer (`75` by default; `40`..`95`, or `0` to hide/disable). Displays live `% ctx` context window watermark badges on both Antigravity (using `steps.metadata` against the `512K` Gemini 4 auto-compact ceiling or model window) and Codex (`token_count` / `model_context_window`), turning amber/coral and flashing a `/compact` banner when an active session crosses the threshold.
 - `collapsedStyle`: `"e05"` (灵动岛·刘海原生融黑, default), `"island"` (灵动岛·悬浮黑曜胶囊), `"e01"` .. `"e10"` (10 dual-state Active×Completed micro-beacons), `"capsule"` (经典双行宽胶囊).
 - `hoverMorph`: `"m1"` (锚点液态撑开), `"m2"` (信标驻留·抽屉浮现), `"m3"` (90ms防误触·灵动展开), `"m4"` (光学景深聚焦).
 - `styleMode`: `"classic"` (经典光学毛玻璃), `"aurora"` (S6 流体极光呼吸), `"frameless"` (S10 去外框悬浮堆叠).

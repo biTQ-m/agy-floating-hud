@@ -14,16 +14,18 @@ Build and install AGY Floating HUD for Antigravity 2.0 Desktop (macOS).
 Options:
   --link         Symlink ${TARGET_DIR} to this directory (default)
   --copy         Copy plugin files into ${TARGET_DIR}
-  --rebuild      Force recompiling macos/AgyFloatingHud.app
-  --no-launch    Do not auto-start AgyFloatingHud.app immediately after install
-  --uninstall    Stop helper and remove ${TARGET_DIR}
-  -h, --help     Show this help message
+  --rebuild          Force recompiling macos/AgyFloatingHud.app
+  --no-launch        Do not auto-start AgyFloatingHud.app immediately after install
+  --no-codex-hooks   Do not register lifecycle hooks in ~/.codex/hooks.json
+  --uninstall        Stop helper and remove ${TARGET_DIR}
+  -h, --help         Show this help message
 EOF
 }
 
 MODE="link"
 REBUILD=0
 AUTO_LAUNCH=1
+INSTALL_CODEX_HOOKS=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,7 +45,14 @@ while [[ $# -gt 0 ]]; do
       AUTO_LAUNCH=0
       shift
       ;;
+    --no-codex-hooks)
+      INSTALL_CODEX_HOOKS=0
+      shift
+      ;;
     --uninstall)
+      if [[ -f "${SCRIPT_DIR}/hooks/codex_hooks_install.py" ]]; then
+        python3 "${SCRIPT_DIR}/hooks/codex_hooks_install.py" --uninstall || true
+      fi
       pkill -x AgyFloatingHud 2>/dev/null || true
       rm -rf "${TARGET_DIR}"
       echo "Stopped AgyFloatingHud and removed ${TARGET_DIR}"
@@ -62,7 +71,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-chmod +x "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/hooks/hud_tracker.py"
+chmod +x "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/hooks/hud_tracker.py" "${SCRIPT_DIR}/hooks/codex_hooks_install.py"
 
 # Build native macOS Floating HUD app bundle
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -117,11 +126,16 @@ rm -rf "${TARGET_DIR}"
 if [[ "${MODE}" == "copy" ]]; then
   mkdir -p "${TARGET_DIR}"
   rsync -a --exclude '.git' --exclude '.DS_Store' --exclude '__pycache__' "${SCRIPT_DIR}/" "${TARGET_DIR}/"
-  chmod +x "${TARGET_DIR}/install.sh" "${TARGET_DIR}/hooks/hud_tracker.py"
+  chmod +x "${TARGET_DIR}/install.sh" "${TARGET_DIR}/hooks/hud_tracker.py" "${TARGET_DIR}/hooks/codex_hooks_install.py"
   echo "Copied ${SCRIPT_DIR} -> ${TARGET_DIR}"
 else
   ln -s "${SCRIPT_DIR}" "${TARGET_DIR}"
   echo "Linked ${TARGET_DIR} -> ${SCRIPT_DIR}"
+fi
+
+if [[ "${INSTALL_CODEX_HOOKS}" == "1" && -d "${HOME}/.codex" ]]; then
+  python3 "${TARGET_DIR}/hooks/codex_hooks_install.py" --install --tracker "${TARGET_DIR}/hooks/hud_tracker.py"
+  echo "Synced Codex lifecycle hooks in ${HOME}/.codex/hooks.json"
 fi
 
 if [[ "${AUTO_LAUNCH}" == "1" && "$(uname -s)" == "Darwin" ]]; then

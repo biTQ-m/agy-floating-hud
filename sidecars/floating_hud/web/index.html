@@ -745,6 +745,48 @@
       gap: 10px;
     }
 
+    .sc-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .provider-tag {
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 999px;
+      flex-shrink: 0;
+      line-height: 1.35;
+      letter-spacing: 0.02em;
+    }
+
+    .provider-tag.is-agy {
+      color: #60a5fa;
+      background: rgba(59, 130, 246, 0.16);
+      border: 1px solid rgba(96, 165, 250, 0.34);
+    }
+
+    .provider-tag.is-codex {
+      color: #c4b5fd;
+      background: rgba(139, 92, 246, 0.18);
+      border: 1px solid rgba(196, 181, 253, 0.36);
+    }
+
+    html[data-theme="pewter"] .provider-tag.is-agy {
+      color: #1d4ed8;
+      background: rgba(37, 99, 235, 0.12);
+      border-color: rgba(37, 99, 235, 0.28);
+    }
+
+    html[data-theme="pewter"] .provider-tag.is-codex {
+      color: #6d28d9;
+      background: rgba(109, 40, 217, 0.12);
+      border-color: rgba(109, 40, 217, 0.28);
+    }
+
     .sc-title {
       font-size: 13px;
       font-weight: 600;
@@ -777,6 +819,54 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-variant-numeric: tabular-nums;
       color: var(--hud-text-3);
+    }
+
+    .ctx-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 9.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 999px;
+      flex-shrink: 0;
+      line-height: 1.35;
+      white-space: nowrap;
+    }
+
+    .ctx-pill.is-normal {
+      color: var(--hud-text-3);
+      background: rgba(255, 255, 255, 0.07);
+    }
+
+    .ctx-pill.is-warning {
+      color: #fcd34d;
+      background: rgba(245, 158, 11, 0.18);
+      border: 1px solid rgba(251, 191, 36, 0.48);
+    }
+
+    .ctx-pill.is-critical {
+      color: #fb923c;
+      background: rgba(249, 115, 22, 0.22);
+      border: 1px solid rgba(251, 146, 60, 0.56);
+    }
+
+    html[data-theme="pewter"] .ctx-pill.is-normal {
+      background: rgba(15, 23, 42, 0.06);
+    }
+
+    html[data-theme="pewter"] .ctx-pill.is-warning {
+      color: #b45309;
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(217, 119, 6, 0.40);
+    }
+
+    html[data-theme="pewter"] .ctx-pill.is-critical {
+      color: #c2410c;
+      background: rgba(234, 88, 12, 0.14);
+      border-color: rgba(234, 88, 12, 0.45);
     }
 
     .sc-row-2 {
@@ -1546,6 +1636,14 @@
             </label>
           </div>
 
+          <div class="setting-row" title="在浮窗与控制中心同步展示 Codex Desktop / CLI 实时会话进度">
+            <span class="setting-label">聚合 Codex 会话</span>
+            <label class="switch">
+              <input type="checkbox" id="chkCodex" checked />
+              <span class="slider-toggle"></span>
+            </label>
+          </div>
+
           <div class="setting-row" title="展开浮窗时同屏最多展示的会话数">
             <span class="setting-label">展示条数</span>
             <div class="seg-group" id="maxCountGroup">
@@ -1553,6 +1651,16 @@
               <button class="seg-btn" data-max="4">4</button>
               <button class="seg-btn" data-max="5">5</button>
               <button class="seg-btn" data-max="6">6</button>
+            </div>
+          </div>
+
+          <div class="setting-row" title="超过阈值时高亮琥珀色 ctx 水位徽章并提示执行 /compact">
+            <span class="setting-label">上下文预警</span>
+            <div class="seg-group" id="ctxWarnGroup">
+              <button type="button" class="seg-btn" data-ctxwarn="65">65%</button>
+              <button type="button" class="seg-btn" data-ctxwarn="75">75%</button>
+              <button type="button" class="seg-btn" data-ctxwarn="85">85%</button>
+              <button type="button" class="seg-btn" data-ctxwarn="0">关</button>
             </div>
           </div>
         </div>
@@ -1963,6 +2071,7 @@
       document.getElementById('chkPinned').checked = Boolean(settings.pinnedExpanded);
       document.getElementById('chkSound').checked = Boolean(settings.soundEnabled);
       document.getElementById('chkAutoDim').checked = Boolean(settings.autoDimIdle);
+      document.getElementById('chkCodex').checked = settings.codexEnabled !== false;
 
       if (Date.now() > opacityDragLockUntil) {
         const pct = Math.min(100, Math.max(20, Math.round((settings.opacity ?? 0.94) * 100)));
@@ -1980,6 +2089,33 @@
       document.querySelectorAll('#maxCountGroup .seg-btn').forEach((btn) => {
         btn.classList.toggle('active', Number(btn.dataset.max) === maxShown);
       });
+
+      const ctxWarn = Number(settings.contextWarnPercent ?? 75);
+      document.querySelectorAll('#ctxWarnGroup .seg-btn').forEach((btn) => {
+        btn.classList.toggle('active', Number(btn.dataset.ctxwarn) === ctxWarn);
+      });
+
+      function formatCompactTokens(tokens) {
+        const n = Number(tokens || 0);
+        if (n >= 1_000_000) {
+          const m = n / 1_000_000;
+          return Math.abs(Math.round(m) - m) < 0.05 ? `${Math.round(m)}M` : `${m.toFixed(1)}M`;
+        }
+        if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+        return String(n);
+      }
+
+      function renderContextPill(s, warnThreshold) {
+        if (!warnThreshold || warnThreshold <= 0) return '';
+        const pct = Number(s.contextPercent || 0);
+        if (!pct || pct <= 0) return '';
+        const pressure = s.contextPressure || (pct >= Math.min(98, Math.max(warnThreshold + 12, 90)) ? 'critical' : pct >= warnThreshold ? 'warning' : 'normal');
+        const usedStr = formatCompactTokens(s.contextUsedTokens);
+        const limitStr = formatCompactTokens(s.contextLimitTokens);
+        const tip = `上下文水位 ${usedStr} / ${limitStr} (${pct}%)${pressure === 'normal' ? '' : ' · 建议执行 /compact 压缩上下文'}`;
+        const prefix = pressure === 'normal' ? '' : '⚠ ';
+        return `<span class="ctx-pill is-${escapeHtml(pressure)}" title="${escapeHtml(tip)}">${prefix}${pct}% ctx</span>`;
+      }
 
       const filtered = sessions.filter((s) => {
         const isAct = (PHASE_META[s.phase] || PHASE_META.completed).active;
@@ -2005,6 +2141,12 @@
           const meta = PHASE_META[p] || PHASE_META.completed;
           const isWaiting = p === 'waiting';
           const isError = p === 'error';
+          const provider = s.provider === 'codex' ? 'codex' : 'antigravity';
+          const rawId = s.rawId || s.id;
+          const showTag = settings.codexEnabled !== false || provider === 'codex';
+          const tagHtml = showTag
+            ? `<span class="provider-tag ${provider === 'codex' ? 'is-codex' : 'is-agy'}">${provider === 'codex' ? 'Codex' : 'AGY'}</span>`
+            : '';
           const title = s.conversationTitle || s.displayTitle || s.workspaceName || `会话 ${s.shortId}`;
           const cardCls = [
             'session-card',
@@ -2031,17 +2173,20 @@
               : renderStageCapsules(s, meta);
 
             return `
-              <div class="${cardCls}" data-cid="${escapeHtml(s.id)}">
+              <div class="${cardCls}" data-cid="${escapeHtml(s.id)}" data-provider="${escapeHtml(provider)}" data-rawid="${escapeHtml(rawId)}">
                 ${washHtml}
                 ${renderStatusGlyph(s, meta)}
                 <div class="sc-body">
                   <div class="sc-row-1">
-                    <span class="sc-title">${escapeHtml(title)}</span>
+                    <div class="sc-title-wrap">${tagHtml}<span class="sc-title">${escapeHtml(title)}</span></div>
                     <div class="sc-right">${rightTopHtml}</div>
                   </div>
                   <div class="sc-row-2">
                     <span class="sc-detail">${escapeHtml(statusLine)}</span>
-                    <span class="sc-time">${escapeHtml(s.timeBadge || '')}</span>
+                    <div class="sc-right">
+                      ${renderContextPill(s, ctxWarn)}
+                      <span class="sc-time">${escapeHtml(s.timeBadge || '')}</span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2049,12 +2194,13 @@
           }
 
           return `
-            <div class="${cardCls}" data-cid="${escapeHtml(s.id)}">
+            <div class="${cardCls}" data-cid="${escapeHtml(s.id)}" data-provider="${escapeHtml(provider)}" data-rawid="${escapeHtml(rawId)}">
               ${renderStatusGlyph(s, meta)}
               <div class="sc-body">
                 <div class="sc-row-1">
-                  <span class="sc-title">${escapeHtml(title)}</span>
+                  <div class="sc-title-wrap">${tagHtml}<span class="sc-title">${escapeHtml(title)}</span></div>
                   <div class="sc-right">
+                    ${renderContextPill(s, ctxWarn)}
                     <span class="sc-time">${escapeHtml(s.timeBadge || '')}</span>
                     ${dismissBtnHtml}
                   </div>
@@ -2074,6 +2220,12 @@
             apiPost('/api/dismiss-session', { conversationId: cid }).then(() => {
               showToast('已移除该条记录');
               setTimeout(refresh, 220);
+            });
+            return;
+          }
+          if (card.dataset.provider === 'codex' && card.dataset.rawid) {
+            apiPost('/api/open-session', { provider: 'codex', rawId: card.dataset.rawid }).then(() => {
+              showToast('已跳转至 Codex 会话');
             });
             return;
           }
@@ -2174,13 +2326,14 @@
       setTimeout(refresh, 650);
     });
 
-    ['chkVisible', 'chkPinned', 'chkSound', 'chkAutoDim'].forEach((id) => {
+    ['chkVisible', 'chkPinned', 'chkSound', 'chkAutoDim', 'chkCodex'].forEach((id) => {
       document.getElementById(id).addEventListener('change', async () => {
         await apiPost('/api/settings', {
           visible: document.getElementById('chkVisible').checked,
           pinnedExpanded: document.getElementById('chkPinned').checked,
           soundEnabled: document.getElementById('chkSound').checked,
           autoDimIdle: document.getElementById('chkAutoDim').checked,
+          codexEnabled: document.getElementById('chkCodex').checked,
         });
         refresh();
       });
@@ -2255,6 +2408,15 @@
         const maxSessionsShown = Number(btn.dataset.max);
         await apiPost('/api/settings', { maxSessionsShown });
         showToast(`最多展示 ${maxSessionsShown} 条会话`);
+        refresh();
+      });
+    });
+
+    document.querySelectorAll('#ctxWarnGroup .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const contextWarnPercent = Number(btn.dataset.ctxwarn);
+        await apiPost('/api/settings', { contextWarnPercent });
+        showToast(contextWarnPercent > 0 ? `上下文预警阈值已设为 ${contextWarnPercent}%` : '已关闭上下文水位显示');
         refresh();
       });
     });

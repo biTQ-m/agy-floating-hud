@@ -21,6 +21,7 @@ MAX_STDIN_BYTES = 1024 * 1024
 MAX_TRACKED_SESSIONS = 24
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>", re.IGNORECASE)
+MY_REQUEST_RE = re.compile(r"##\s*My request:\s*", re.IGNORECASE)
 METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*$", re.IGNORECASE)
 CHECKBOX_RE = re.compile(r"^\s*[-*+]\s*\[([ xX/])\]\s*(.+?)\s*$")
 
@@ -39,9 +40,103 @@ def clean_user_input(raw: Any) -> str:
     m = USER_REQ_RE.search(text)
     if m:
         text = m.group(1)
+    req_matches = list(MY_REQUEST_RE.finditer(text))
+    if req_matches:
+        text = text[req_matches[-1].end():]
     text = METADATA_RE.sub("", text).strip()
     text = re.sub(r"\s+", " ", text)
     return text[:180]
+
+
+def is_codex_payload(payload: dict[str, Any]) -> bool:
+    if "conversationId" in payload:
+        return False
+    return "session_id" in payload or "hook_event_name" in payload
+
+
+def summarize_codex_tool(tool_name: Any, tool_input: Any) -> tuple[str, str]:
+    name = str(tool_name or "").strip()
+    parsed_input: dict[str, Any] = {}
+    if isinstance(tool_input, dict):
+        parsed_input = tool_input
+    elif isinstance(tool_input, str):
+        raw_s = tool_input.strip()
+        if raw_s.startswith("{"):
+            try:
+                cand = json.loads(raw_s)
+                if isinstance(cand, dict):
+                    parsed_input = cand
+            except Exception:
+                parsed_input = {}
+
+    if name in ("Bash", "exec", "exec_command"):
+        cmd = str(
+            parsed_input.get("command")
+            or parsed_input.get("cmd")
+            or (tool_input if isinstance(tool_input, str) else "")
+        ).strip()
+        cmd = re.sub(r"\s+", " ", cmd)
+        return name, f"终端: {cmd[:60]}" if cmd else "执行终端命令"
+
+    if name in ("Write", "Edit", "MultiEdit", "apply_patch"):
+        path_val = str(parsed_input.get("file_path") or parsed_input.get("path") or "").strip()
+        base_path = Path(path_val).name if path_val else ""
+        return name, f"编辑 {base_path}" if base_path else "修改文件"
+
+    if name in ("Read", "view_image"):
+        path_val = str(parsed_input.get("file_path") or parsed_input.get("path") or "").strip()
+        base_path = Path(path_val).name if path_val else ""
+        return name, f"读取 {base_path}" if base_path else "读取文件"
+
+    if name in ("WebSearch", "web_search"):
+        q = str(parsed_input.get("query") or "").strip()
+        return name, f"搜索: {q[:50]}" if q else "网页搜索"
+
+    if name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        if len(parts) == 3 and parts[1] and parts[2]:
+            return name, f"MCP: {parts[1]}/{parts[2]}"
+        return name, f"MCP: {name[5:]}"
+
+    if name:
+        return name, f"执行 {name}"
+    return "", ""
+
+
+def compute_codex_phase_and_detail(
+    event_name: str,
+    tool_name: str,
+    tool_summary: str,
+    agent_type: str,
+    prev_phase: str,
+) -> tuple[str, str]:
+    if event_name == "SessionStart":
+        kept = (
+            prev_phase
+            if prev_phase in ("thinking", "running_tool", "waiting", "streaming", "completed", "canceled", "error")
+            else "idle"
+        )
+        return kept, "Codex 会话已就绪"
+    if event_name == "UserPromptSubmit":
+        return "thinking", "收到指令 · Codex 正在思考…"
+    if event_name == "PreToolUse":
+        return "running_tool", f"执行中: {tool_summary}" if tool_summary else f"执行工具: {tool_name or 'tool'}"
+    if event_name == "PermissionRequest":
+        return "waiting", f"待确认权限: {tool_summary}" if tool_summary else "等待用户授权确认"
+    if event_name == "PostToolUse":
+        return "thinking", f"已完成: {tool_summary}" if tool_summary else "工具执行完毕 · 继续推理…"
+    if event_name == "SubagentStart":
+        return "running_tool", f"子代理运行中 ({agent_type})" if agent_type else "子代理已启动"
+    if event_name == "SubagentStop":
+        return "thinking", "子代理已完成 · 汇总结果…"
+    if event_name == "Interrupt":
+        return "canceled", "用户已中止执行"
+    if event_name == "Stop":
+        return "completed", "已完成本轮回复"
+    if event_name == "SessionEnd":
+        kept = prev_phase if prev_phase in ("completed", "canceled", "error") else "idle"
+        return kept, "会话已结束"
+    return "thinking", "处理中…"
 
 
 def summarize_tool(tool_call: Any) -> tuple[str, str]:
@@ -294,7 +389,114 @@ def is_unsolicited_server_restart_turn(transcript_path: str) -> bool:
     return in_restart_housekeeping
 
 
+def process_codex_hook_payload(payload: dict[str, Any], data_dir: Path) -> str:
+    event_name = str(payload.get("hook_event_name") or "")
+    raw_id = str(payload.get("session_id") or "").strip()
+    if not raw_id:
+        return event_name
+
+    session_key = f"codex:{raw_id}"
+    state_path = data_dir / "hud_state.json"
+    state = load_existing(state_path)
+    sessions = state.get("sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+
+    if event_name == "SessionStart" and session_key not in sessions and not payload.get("prompt"):
+        return event_name
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    prev = sessions.get(session_key)
+    if not isinstance(prev, dict):
+        prev = {}
+
+    workspace_paths = payload.get("workspace_roots") or prev.get("workspacePaths") or []
+    cwd = str(payload.get("workspace_cwd") or payload.get("cwd") or prev.get("cwd") or "")
+    workspace_name = derive_workspace_name(workspace_paths, cwd) or str(prev.get("workspaceName") or "")
+
+    user_input = clean_user_input(payload.get("prompt")) or str(prev.get("lastUserInput") or "")
+    transcript_path = str(payload.get("transcript_path") or prev.get("transcriptPath") or "")
+    model_name = str(payload.get("model") or prev.get("modelName") or "")
+    turn_id = str(payload.get("turn_id") or prev.get("turnId") or "")
+    agent_type = str(payload.get("agent_type") or "").strip()
+
+    prev_phase = str(prev.get("phase") or "")
+    prev_turn_id = str(prev.get("turnId") or "")
+
+    tool_name, tool_summary = summarize_codex_tool(payload.get("tool_name"), payload.get("tool_input"))
+    phase, detail = compute_codex_phase_and_detail(
+        event_name=event_name,
+        tool_name=tool_name,
+        tool_summary=tool_summary,
+        agent_type=agent_type,
+        prev_phase=prev_phase,
+    )
+
+    turn_started_at = str(prev.get("turnStartedAt") or "")
+    if (
+        not turn_started_at
+        or event_name == "UserPromptSubmit"
+        or (turn_id and turn_id != prev_turn_id)
+        or (prev_phase in ("completed", "canceled", "error", "idle", "") and phase in ("thinking", "running_tool", "waiting"))
+    ):
+        turn_started_at = now_iso
+
+    completed_at = (
+        now_iso
+        if phase in ("completed", "canceled", "error")
+        else ("" if phase in ("thinking", "running_tool", "waiting") else str(prev.get("completedAt") or ""))
+    )
+
+    sessions[session_key] = {
+        "conversationId": session_key,
+        "provider": "codex",
+        "rawId": raw_id,
+        "turnId": turn_id,
+        "workspaceName": workspace_name,
+        "workspacePaths": workspace_paths,
+        "cwd": cwd,
+        "modelName": model_name,
+        "transcriptPath": transcript_path,
+        "artifactDirectoryPath": str(prev.get("artifactDirectoryPath") or ""),
+        "lastUserInput": user_input,
+        "lastEvent": event_name or str(prev.get("lastEvent") or ""),
+        "phase": phase,
+        "detail": detail,
+        "stepIdx": int(prev.get("stepIdx") or 0),
+        "invocationNum": prev.get("invocationNum", 0),
+        "executionNum": prev.get("executionNum", 0),
+        "lastToolName": tool_name or str(prev.get("lastToolName") or ""),
+        "lastToolSummary": tool_summary or str(prev.get("lastToolSummary") or ""),
+        "lastToolError": "",
+        "terminationReason": "USER_CANCELED" if event_name == "Interrupt" else "",
+        "fullyIdle": event_name in ("Stop", "Interrupt", "SessionEnd"),
+        "taskStats": prev.get("taskStats"),
+        "turnStartedAt": turn_started_at,
+        "completedAt": completed_at,
+        "updatedAt": now_iso,
+    }
+
+    if len(sessions) > MAX_TRACKED_SESSIONS:
+        ordered = sorted(
+            sessions.items(),
+            key=lambda kv: str((kv[1] or {}).get("updatedAt") or ""),
+            reverse=True,
+        )
+        sessions = dict(ordered[:MAX_TRACKED_SESSIONS])
+
+    next_state = {
+        "activeConversationId": session_key,
+        "updatedAt": now_iso,
+        "sessions": sessions,
+    }
+    atomic_write_json(state_path, next_state)
+    return event_name
+
+
 def process_hook_payload(payload: dict[str, Any], data_dir: Path) -> str:
+    if is_codex_payload(payload):
+        return process_codex_hook_payload(payload, data_dir)
+
     event_name = str(payload.get("hookEventName") or "")
     conv_id = str(payload.get("conversationId") or "").strip()
     if not conv_id:
@@ -363,6 +565,8 @@ def process_hook_payload(payload: dict[str, Any], data_dir: Path) -> str:
 
     sessions[conv_id] = {
         "conversationId": conv_id,
+        "provider": "antigravity",
+        "rawId": conv_id,
         "workspaceName": workspace_name,
         "workspacePaths": workspace_paths,
         "cwd": cwd,
@@ -406,16 +610,18 @@ def process_hook_payload(payload: dict[str, Any], data_dir: Path) -> str:
 
 def main() -> int:
     event_name = ""
+    codex_mode = False
     try:
         raw = sys.stdin.read(MAX_STDIN_BYTES)
         payload = json.loads(raw) if raw.strip() else {}
         if isinstance(payload, dict):
+            codex_mode = is_codex_payload(payload)
             event_name = process_hook_payload(payload, resolve_data_dir())
     except Exception:
         # Never block or fail the agent execution loop.
         pass
 
-    if event_name == "Stop":
+    if not codex_mode and event_name == "Stop":
         sys.stdout.write(json.dumps({"decision": "allow"}))
     else:
         sys.stdout.write("{}")
