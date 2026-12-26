@@ -251,9 +251,30 @@ class HudTrackerTest(unittest.TestCase):
             self.assertEqual(resumed["phase"], "thinking")
             self.assertNotEqual(resumed["updatedAt"], "2026-12-01T07:02:17+00:00")
 
+    def test_codex_requires_opt_in_and_stops_writing_when_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            settings = data_dir / "settings.json"
+            state = data_dir / "hud_state.json"
+            prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "sample", "prompt": "test"}
+            hud_tracker.process_hook_payload(prompt, data_dir)
+            self.assertFalse(state.exists())
+
+            hud_tracker.atomic_write_json(settings, {"codexEnabled": True})
+            hud_tracker.process_hook_payload(prompt, data_dir)
+            snapshot = state.read_bytes()
+            self.assertIn("codex:sample", json.loads(snapshot)["sessions"])
+            hud_tracker.atomic_write_json(settings, {"codexEnabled": False})
+            hud_tracker.process_hook_payload({"hook_event_name": "Stop", "session_id": "sample"}, data_dir)
+            self.assertEqual(state.read_bytes(), snapshot)
+
+            hud_tracker.process_hook_payload({"hookEventName": "UserPromptSubmit", "conversationId": "agy"}, data_dir)
+            self.assertIn("agy", json.loads(state.read_bytes())["sessions"])
+
     def test_codex_lifecycle_permission_wait_and_preamble_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data"
+            hud_tracker.atomic_write_json(data_dir / "settings.json", {"codexEnabled": True})
             sess_id = "01a287e8-4389-7171-8d1e-fe1224c97abc"
             key = f"codex:{sess_id}"
 
@@ -350,6 +371,7 @@ class HudTrackerTest(unittest.TestCase):
     def test_codex_session_start_does_not_create_fake_active_turn_and_interrupt_cancels(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data"
+            hud_tracker.atomic_write_json(data_dir / "settings.json", {"codexEnabled": True})
             sess_id = "01a28888-1d54-7f00-af27-6f821090bc82"
             key = f"codex:{sess_id}"
 
@@ -394,6 +416,7 @@ class HudTrackerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ)
             env["PLUGIN_DATA"] = tmp
+            hud_tracker.atomic_write_json(Path(tmp) / "settings.json", {"codexEnabled": True})
 
             codex_stop = subprocess.run(
                 [sys.executable, tracker_script],

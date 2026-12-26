@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PLUGIN_NAME="agy-floating-hud"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${HOME}/.gemini/config/plugins/${PLUGIN_NAME}"
 DATA_DIR="${HOME}/.gemini/antigravity/plugin_data/${PLUGIN_NAME}"
 
@@ -16,7 +17,8 @@ Options:
   --copy         Copy plugin files into ${TARGET_DIR}
   --rebuild          Force recompiling macos/AgyFloatingHud.app
   --no-launch        Do not auto-start AgyFloatingHud.app immediately after install
-  --no-codex-hooks   Do not register lifecycle hooks in ~/.codex/hooks.json
+  --codex-hooks      Register optional low-latency Codex hooks (enable tracking in the HUD)
+  --no-codex-hooks   Skip Codex hook registration (default)
   --uninstall        Stop helper and remove ${TARGET_DIR}
   -h, --help         Show this help message
 EOF
@@ -25,7 +27,7 @@ EOF
 MODE="link"
 REBUILD=0
 AUTO_LAUNCH=1
-INSTALL_CODEX_HOOKS=1
+INSTALL_CODEX_HOOKS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,6 +45,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-launch)
       AUTO_LAUNCH=0
+      shift
+      ;;
+    --codex-hooks)
+      INSTALL_CODEX_HOOKS=1
       shift
       ;;
     --no-codex-hooks)
@@ -70,7 +76,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 chmod +x "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/hooks/hud_tracker.py" "${SCRIPT_DIR}/hooks/codex_hooks_install.py"
 
 # Build native macOS Floating HUD app bundle

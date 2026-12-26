@@ -1636,10 +1636,10 @@
             </label>
           </div>
 
-          <div class="setting-row" title="在浮窗与控制中心同步展示 Codex Desktop / CLI 实时会话进度">
-            <span class="setting-label">聚合 Codex 会话</span>
+          <div class="setting-row" title="开启后追踪 Codex Desktop 和 CLI 会话，关闭后停止监听目录、读取会话和写入 Hook 状态">
+            <span class="setting-label">追踪 Codex 会话</span>
             <label class="switch">
-              <input type="checkbox" id="chkCodex" checked />
+              <input type="checkbox" id="chkCodex" aria-label="追踪 Codex 会话" />
               <span class="slider-toggle"></span>
             </label>
           </div>
@@ -2071,7 +2071,7 @@
       document.getElementById('chkPinned').checked = Boolean(settings.pinnedExpanded);
       document.getElementById('chkSound').checked = Boolean(settings.soundEnabled);
       document.getElementById('chkAutoDim').checked = Boolean(settings.autoDimIdle);
-      document.getElementById('chkCodex').checked = settings.codexEnabled !== false;
+      document.getElementById('chkCodex').checked = settings.codexEnabled === true;
 
       if (Date.now() > opacityDragLockUntil) {
         const pct = Math.min(100, Math.max(20, Math.round((settings.opacity ?? 0.94) * 100)));
@@ -2143,7 +2143,7 @@
           const isError = p === 'error';
           const provider = s.provider === 'codex' ? 'codex' : 'antigravity';
           const rawId = s.rawId || s.id;
-          const showTag = settings.codexEnabled !== false || provider === 'codex';
+          const showTag = settings.codexEnabled === true;
           const tagHtml = showTag
             ? `<span class="provider-tag ${provider === 'codex' ? 'is-codex' : 'is-agy'}">${provider === 'codex' ? 'Codex' : 'AGY'}</span>`
             : '';
@@ -2326,15 +2326,16 @@
       setTimeout(refresh, 650);
     });
 
-    ['chkVisible', 'chkPinned', 'chkSound', 'chkAutoDim', 'chkCodex'].forEach((id) => {
-      document.getElementById(id).addEventListener('change', async () => {
-        await apiPost('/api/settings', {
-          visible: document.getElementById('chkVisible').checked,
-          pinnedExpanded: document.getElementById('chkPinned').checked,
-          soundEnabled: document.getElementById('chkSound').checked,
-          autoDimIdle: document.getElementById('chkAutoDim').checked,
-          codexEnabled: document.getElementById('chkCodex').checked,
-        });
+    const toggles = {
+      chkVisible: 'visible',
+      chkPinned: 'pinnedExpanded',
+      chkSound: 'soundEnabled',
+      chkAutoDim: 'autoDimIdle',
+      chkCodex: 'codexEnabled',
+    };
+    Object.entries(toggles).forEach(([id, setting]) => {
+      document.getElementById(id).addEventListener('change', async (event) => {
+        await apiPost('/api/settings', { [setting]: event.target.checked });
         refresh();
       });
     });

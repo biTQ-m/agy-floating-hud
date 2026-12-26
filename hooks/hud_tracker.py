@@ -391,6 +391,9 @@ def is_unsolicited_server_restart_turn(transcript_path: str) -> bool:
 
 def process_codex_hook_payload(payload: dict[str, Any], data_dir: Path) -> str:
     event_name = str(payload.get("hook_event_name") or "")
+    if load_existing(data_dir / "settings.json").get("codexEnabled") is not True:
+        return event_name
+
     raw_id = str(payload.get("session_id") or "").strip()
     if not raw_id:
         return event_name

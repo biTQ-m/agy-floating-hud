@@ -726,7 +726,7 @@ struct HudSettings: Codable, Equatable {
     var contextWarnPercent: Int? = nil
 
     var isCodexEnabled: Bool {
-        codexEnabled ?? true
+        codexEnabled == true
     }
 
     var resolvedContextWarnPercent: Int {
@@ -891,9 +891,39 @@ private enum ProtoWire {
 
 // MARK: - Cached SQLite Facts
 
+/// Keep the fast path and directory rescans on the same timestamp precision.
+private struct FileStamp: Equatable {
+    let inode: ino_t
+    let size: UInt64
+    let mtime: TimeInterval
+
+    init?(_ path: String) {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        inode = info.st_ino
+        size = UInt64(info.st_size)
+        mtime = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
+    }
+}
+
+private struct DatabaseStamp: Equatable {
+    let db: FileStamp
+    let wal: FileStamp?
+
+    init?(_ url: URL) {
+        let path = url.path
+        guard let db = FileStamp(path) else { return nil }
+        self.db = db
+        wal = FileStamp(path + "-wal")
+    }
+
+    var mtime: TimeInterval { max(db.mtime, wal?.mtime ?? 0) }
+}
+
 private struct DBCachedRecord {
     var convId: String
-    var effectiveMtime: TimeInterval
+    let stamp: DatabaseStamp
+    var effectiveMtime: TimeInterval { stamp.mtime }
     var parentConversationId: String
     var rootConversationId: String
     var projectId: String
@@ -985,7 +1015,7 @@ struct NotchScreenMetrics: Equatable {
 }
 
 private struct CachedTaskMeta {
-    var mtime: Date
+    var stamp: FileStamp
     var stats: TaskChecklistStats?
 }
 
@@ -1079,7 +1109,6 @@ final class HudViewModel: ObservableObject {
     let siblingStatusURL: URL
 
     private var cachedFastBridgePort: Int = 0
-    private var lastHudStateMtime: Date? = nil
     private lazy var fastNavSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 0.45
@@ -1088,29 +1117,42 @@ final class HudViewModel: ObservableObject {
         return URLSession(configuration: cfg)
     }()
 
-    private var summariesCacheMtime: TimeInterval = 0
+    private var summariesStamp: DatabaseStamp?
     private var summariesCache: [String: SummaryDBEntry] = [:]
     private var summariesOrderedIds: [String] = []
+    private var conversationURLs: [String: URL] = [:]
+    private var recentConversationIDs: Set<String> = []
+    private var nextConversationScan: TimeInterval = 0
     private var dbCache: [String: DBCachedRecord] = [:]
+    private var annotationCache: [String: (stamp: FileStamp, title: String)] = [:]
     private var taskCache: [String: CachedTaskMeta] = [:]
-    private var codexThreadsCacheMtime: TimeInterval = 0
-    private var codexThreadsCacheWalSize: UInt64 = 0
+    private typealias SessionMap = [String: [String: Any]]
+    private var sessionFiles: [URL: (stamp: FileStamp, sessions: SessionMap)] = [:]
+    private var isoDateCache: [String: Date] = [:]
+    private let compactOverride = ProcessInfo.processInfo.environment["AGY_CLI_AUTO_COMPACT_OVERRIDE"]
+    private var codexStateURL: URL?
+    private var nextCodexScan: TimeInterval = 0
+    private var codexThreadsStamp: DatabaseStamp?
     private var codexThreadsCache: [CodexThreadRecord] = []
     private var codexRolloutCache: [String: CodexRolloutState] = [:]
-    private var codexModelWindowsCacheMtime: TimeInterval = 0
+    private var codexModelWindowsStamp: FileStamp?
     private var codexModelWindowsCache: [String: Int] = [:]
     private var previousPhases: [String: SessionPhase] = [:]
     private var alertedHighContextIds: Set<String> = []
     private var hasSeededInitialPhases = false
-    private var lastSettingsMtime: Date? = nil
+    private var settingsStamp: FileStamp?
     private var lastChimeAt: Date = .distantPast
     private var flashClearWorkItem: DispatchWorkItem? = nil
+    private var flashProvider: SessionProvider?
     private var hoverEnterWorkItem: DispatchWorkItem? = nil
     private var hoverExitWorkItem: DispatchWorkItem? = nil
     private var contentRevealWorkItem: DispatchWorkItem? = nil
     private var collapseCanvasWorkItem: DispatchWorkItem? = nil
     private var pendingOpacitySaveWorkItem: DispatchWorkItem? = nil
-    private var watchSources: [DispatchSourceFileSystemObject] = []
+    private var pluginWatcher: DispatchSourceFileSystemObject?
+    private var conversationWatcher: DispatchSourceFileSystemObject?
+    private var codexWatcher: DispatchSourceFileSystemObject?
+    private var refreshScheduled = false
 
     private let isoFormatterWithFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -1330,6 +1372,7 @@ final class HudViewModel: ObservableObject {
             let enterItem = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
                 self.hoverEnterWorkItem = nil
+                self.now = Date()
                 if !self.isCanvasExpanded {
                     self.isCanvasExpanded = true
                 }
@@ -1427,7 +1470,34 @@ final class HudViewModel: ObservableObject {
         var next = settings
         mutate(&next)
         next.opacity = next.clampedOpacity
+        let codexChanged = settings.isCodexEnabled != next.isCodexEnabled
+        applySettings(next)
+        saveSettings()
+        if codexChanged { refreshAll() }
+        writeHelperStatus()
+    }
+
+    private func applySettings(_ next: HudSettings) {
+        if settings.isCodexEnabled && !next.isCodexEnabled {
+            codexWatcher?.cancel()
+            codexWatcher = nil
+            codexStateURL = nil
+            nextCodexScan = 0
+            codexThreadsStamp = nil
+            codexThreadsCache.removeAll()
+            codexRolloutCache.removeAll()
+            codexModelWindowsStamp = nil
+            codexModelWindowsCache.removeAll()
+            previousPhases = previousPhases.filter { !$0.key.hasPrefix("codex:") }
+            alertedHighContextIds = alertedHighContextIds.filter { !$0.hasPrefix("codex:") }
+            if flashProvider == .codex {
+                flashClearWorkItem?.cancel()
+                flashBanner = nil
+                flashProvider = nil
+            }
+        }
         settings = next
+        if next.visible { now = Date() }
         if next.pinnedExpanded {
             isCanvasExpanded = true
             isContentRevealed = true
@@ -1435,8 +1505,6 @@ final class HudViewModel: ObservableObject {
             isCanvasExpanded = false
             isContentRevealed = false
         }
-        saveSettings()
-        writeHelperStatus()
         onLayoutChange?()
         onAlphaChange?()
         onStatusChange?()
@@ -1447,13 +1515,8 @@ final class HudViewModel: ObservableObject {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(settings)
-            let tmpURL = pluginDataDir.appendingPathComponent(".settings_\(ProcessInfo.processInfo.processIdentifier).tmp")
-            try data.write(to: tmpURL, options: .atomic)
-            _ = try? FileManager.default.replaceItemAt(settingsURL, withItemAt: tmpURL)
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: settingsURL.path),
-               let mtime = attrs[.modificationDate] as? Date {
-                lastSettingsMtime = mtime
-            }
+            try data.write(to: settingsURL, options: .atomic)
+            settingsStamp = FileStamp(settingsURL.path)
         } catch {
             // ignore transient write errors
         }
@@ -1663,6 +1726,7 @@ final class HudViewModel: ObservableObject {
     }
 
     func jumpToCodexSession(_ session: SessionSnapshot) {
+        guard settings.isCodexEnabled else { return }
         let rawThreadId = session.effectiveRawId
         if session.sourceKind == "cli" && NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").isEmpty {
             let terminalBundles = [
@@ -1730,118 +1794,101 @@ final class HudViewModel: ObservableObject {
 
     // MARK: - Watchers & Polling
 
-    private func watchDirectory(_ url: URL, isPluginDir: Bool = false) {
+    private func watchDirectory(
+        _ url: URL, onChange: @escaping () -> Void
+    ) -> DispatchSourceFileSystemObject? {
         let fd = open(url.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename, .extend],
             queue: .main
         )
-        src.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            if isPluginDir {
-                self.loadSettingsIfNeeded(force: false)
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: self.hudStateURL.path),
-                   let mtime = attrs[.modificationDate] as? Date {
-                    if self.lastHudStateMtime == nil || mtime > self.lastHudStateMtime! {
-                        self.lastHudStateMtime = mtime
-                        self.refreshAll()
-                    }
-                }
-            } else {
-                self.refreshAll()
-            }
+        source.setEventHandler(handler: onChange)
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
+
+    // Coalesce bursts of DB/WAL creation without postponing refresh during sustained writes.
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            self.refreshScheduled = false
+            self.refreshAll()
         }
-        src.setCancelHandler {
-            close(fd)
-        }
-        src.resume()
-        watchSources.append(src)
     }
 
     private func startWatchers() {
-        watchDirectory(pluginDataDir, isPluginDir: true)
-        if FileManager.default.fileExists(atPath: conversationsDir.path) {
-            watchDirectory(conversationsDir)
-        }
-        if FileManager.default.fileExists(atPath: codexDir.path) {
-            watchDirectory(codexDir)
+        pluginWatcher = watchDirectory(pluginDataDir) { [weak self] in
+            guard let self else { return }
+            if self.loadSettingsIfNeeded(force: false)
+                || FileStamp(self.hudStateURL.path) != self.sessionFiles[self.hudStateURL]?.stamp {
+                self.refreshAll()
+            }
         }
 
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self = self else { return }
-                self.now = Date()
-                self.pulseTick.toggle()
+        let poll = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
                 self.loadSettingsIfNeeded(force: false)
                 self.refreshAll()
-                self.onAlphaChange?()
+                self.updateDisplayClock()
             }
         }
+        poll.tolerance = 0.05
 
-        Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.writeHelperStatus()
-            }
+        let heartbeat = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.writeHelperStatus() }
+        }
+        heartbeat.tolerance = 0.3
+    }
+
+    private func updateDisplayClock() {
+        guard settings.visible else { return }
+        let time = Date()
+        let active = activeCount > 0
+        let style = settings.resolvedCollapsedStyle
+        let displaysTime = isExpanded || [.capsule, .island, .e01, .e07].contains(style)
+        let interval: Int = displaysTime && (active || isExpanded) ? 1 : 15
+        if Int(time.timeIntervalSince1970) / interval != Int(now.timeIntervalSince1970) / interval {
+            now = time
+            onAlphaChange?()
+        }
+        if active && (isExpanded || [.capsule, .e06, .e10].contains(style)) {
+            pulseTick.toggle()
         }
     }
 
-    private func loadSettingsIfNeeded(force: Bool) {
-        if !force && pendingOpacitySaveWorkItem != nil {
-            return
-        }
-        guard FileManager.default.fileExists(atPath: settingsURL.path) else {
+    @discardableResult
+    private func loadSettingsIfNeeded(force: Bool) -> Bool {
+        guard force || pendingOpacitySaveWorkItem == nil else { return false }
+        guard let stamp = FileStamp(settingsURL.path) else {
             if force { saveSettings() }
-            return
+            return false
         }
-        if !force {
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: settingsURL.path),
-               let mtime = attrs[.modificationDate] as? Date,
-               let prev = lastSettingsMtime,
-               mtime <= prev {
-                return
-            }
+        guard force || stamp != settingsStamp,
+              let data = try? Data(contentsOf: settingsURL),
+              var decoded = try? JSONDecoder().decode(HudSettings.self, from: data) else {
+            return false
         }
-        if let data = try? Data(contentsOf: settingsURL),
-           var decoded = try? JSONDecoder().decode(HudSettings.self, from: data) {
-            decoded.opacity = decoded.clampedOpacity
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: settingsURL.path),
-               let mtime = attrs[.modificationDate] as? Date {
-                lastSettingsMtime = mtime
-            }
-            if decoded != settings {
-                settings = decoded
-                if decoded.pinnedExpanded {
-                    isCanvasExpanded = true
-                    isContentRevealed = true
-                } else if !isHovered {
-                    isCanvasExpanded = false
-                    isContentRevealed = false
-                }
-                refreshAll()
-                onLayoutChange?()
-                onAlphaChange?()
-                onStatusChange?()
-            }
-        }
+        settingsStamp = stamp
+        decoded.opacity = decoded.clampedOpacity
+        guard decoded != settings else { return false }
+        applySettings(decoded)
+        return true
     }
 
     // MARK: - Real-Time SQLite + Hook Merge
 
     func refreshAll() {
         let summariesMap = readConversationSummaries()
-        let hookMap = readHookSessions()
-        let siblingMap = readSiblingSessions()
+        let hookMap = readSessions(at: hudStateURL)
+        let siblingMap = readSessions(at: siblingStatusURL)
         let prioritizedIds = Set(hookMap.keys).union(siblingMap.keys).union(summariesOrderedIds.prefix(25))
-        let recentDBs = listRecentConversationDBs(limit: 40, mustInclude: prioritizedIds)
-
-        var records: [DBCachedRecord] = []
-        for item in recentDBs {
-            if let rec = inspectConversationDB(convId: item.id, dbURL: item.url, effectiveMtime: item.mtime) {
-                records.append(rec)
-            }
-        }
+        let records = recentConversationRecords(limit: 40, mustInclude: prioritizedIds)
 
         let checkNow = Date()
 
@@ -1921,10 +1968,8 @@ final class HudViewModel: ObservableObject {
                 now: checkNow
             )
 
-            let convTitle = nonEmpty(
-                sumEntry?.title,
-                readAnnotationTitle(convId: convId)
-            )
+            let summaryTitle = nonEmpty(sumEntry?.title)
+            let convTitle = summaryTitle.isEmpty ? readAnnotationTitle(convId: convId) : summaryTitle
 
             let wsName = nonEmpty(
                 rec.workspaceName,
@@ -2027,6 +2072,7 @@ final class HudViewModel: ObservableObject {
             }
             if a.phase == .waiting && b.phase != .waiting { return true }
             if b.phase == .waiting && a.phase != .waiting { return false }
+            if a.updatedAt == b.updatedAt { return a.id < b.id }
             return a.updatedAt > b.updatedAt
         }
 
@@ -2152,13 +2198,15 @@ final class HudViewModel: ObservableObject {
         }
     }
 
-    private func showFlashBanner(_ banner: FlashBanner) {
+    private func showFlashBanner(_ banner: FlashBanner, provider: SessionProvider) {
+        flashProvider = provider
         flashBanner = banner
         onLayoutChange?()
         flashClearWorkItem?.cancel()
         let clearItem = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.flashBanner = nil
+            self.flashProvider = nil
             self.onLayoutChange?()
         }
         flashClearWorkItem = clearItem
@@ -2180,7 +2228,7 @@ final class HudViewModel: ObservableObject {
                     } else if pct >= warnAt && !alertedHighContextIds.contains(snap.id) {
                         alertedHighContextIds.insert(snap.id)
                         if snap.phase.isActive && flashBanner == nil {
-                            showFlashBanner(.highContext(snap.displayTitle, pct))
+                            showFlashBanner(.highContext(snap.displayTitle, pct), provider: snap.provider)
                         }
                     }
                 }
@@ -2197,7 +2245,10 @@ final class HudViewModel: ObservableObject {
 
         let countChanged = sessions.count != nextSessions.count
         if sessions != nextSessions {
+            let wasActive = activeCount > 0
             sessions = nextSessions
+            if settings.visible && !wasActive && activeCount > 0 { now = Date() }
+            onAlphaChange?()
             writeHelperStatus()
             onStatusChange?()
             if countChanged {
@@ -2229,7 +2280,7 @@ final class HudViewModel: ObservableObject {
         }
 
         if let banner = banner {
-            showFlashBanner(banner)
+            showFlashBanner(banner, provider: session.provider)
         }
 
         if settings.soundEnabled, let sName = soundName {
@@ -2243,45 +2294,54 @@ final class HudViewModel: ObservableObject {
 
     // MARK: - Read-Only SQLite Inspector
 
-    private func listRecentConversationDBs(limit: Int, mustInclude: Set<String>) -> [(id: String, url: URL, mtime: TimeInterval)] {
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: conversationsDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+    private func recentConversationRecords(limit: Int, mustInclude: Set<String>) -> [DBCachedRecord] {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if uptime >= nextConversationScan {
+            nextConversationScan = uptime + 5
+            if conversationWatcher == nil {
+                conversationWatcher = watchDirectory(conversationsDir) { [weak self] in
+                    self?.nextConversationScan = 0
+                    self?.scheduleRefresh()
+                }
+            }
+            scanConversationDirectory(limit: limit)
         }
 
-        var list: [(id: String, url: URL, mtime: TimeInterval)] = []
-        var byId: [String: (id: String, url: URL, mtime: TimeInterval)] = [:]
-        for url in entries where url.pathExtension == "db" {
-            let cid = url.deletingPathExtension().lastPathComponent
-            guard cid.count >= 32 else { continue }
-            var mt: TimeInterval = 0
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-               let d = attrs[.modificationDate] as? Date {
-                mt = d.timeIntervalSince1970
-            }
-            let walPath = url.path + "-wal"
-            if let walAttrs = try? FileManager.default.attributesOfItem(atPath: walPath),
-               let wd = walAttrs[.modificationDate] as? Date {
-                mt = max(mt, wd.timeIntervalSince1970)
-            }
-            if mt > 0 {
-                let item = (cid, url, mt)
-                list.append(item)
-                byId[cid] = item
+        // Only use IDs discovered in the directory. A hook can prioritize an older DB
+        // immediately, but never supply a filesystem path.
+        return recentConversationIDs.union(mustInclude).compactMap { id in
+            guard let url = conversationURLs[id] else { return nil }
+            return inspectConversationDB(convId: id, dbURL: url)
+        }
+    }
+
+    private func scanConversationDirectory(limit: Int) {
+        // Bulk dates are for ranking only. Both paths validate SQLite with DatabaseStamp.
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: conversationsDir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else {
+            conversationURLs.removeAll()
+            recentConversationIDs.removeAll()
+            return
+        }
+        var urls: [String: URL] = [:]
+        var modified: [String: Date] = [:]
+        for url in entries {
+            let name = url.lastPathComponent
+            let isDB = name.hasSuffix(".db")
+            guard isDB || name.hasSuffix(".db-wal") else { continue }
+            let id = String(name.dropLast(isDB ? 3 : 7))
+            guard id.count >= 32 else { continue }
+            if isDB { urls[id] = url }
+            if let date = try? url.resourceValues(forKeys: keys).contentModificationDate {
+                modified[id] = max(modified[id] ?? .distantPast, date)
             }
         }
-        list.sort { $0.mtime > $1.mtime }
-        var selected = Array(list.prefix(limit))
-        let selectedIds = Set(selected.map(\.id))
-        for cid in mustInclude where !selectedIds.contains(cid) {
-            if let item = byId[cid] {
-                selected.append(item)
-            }
-        }
-        return selected
+        conversationURLs = urls
+        recentConversationIDs = Set(urls.keys.sorted {
+            (modified[$0] ?? .distantPast) > (modified[$1] ?? .distantPast)
+        }.prefix(limit))
     }
 
     private func openSQLiteReadOnly(dbURL: URL) -> OpaquePointer? {
@@ -2307,8 +2367,9 @@ final class HudViewModel: ObservableObject {
         return nil
     }
 
-    private func inspectConversationDB(convId: String, dbURL: URL, effectiveMtime: TimeInterval) -> DBCachedRecord? {
-        if let cached = dbCache[convId], cached.effectiveMtime == effectiveMtime {
+    private func inspectConversationDB(convId: String, dbURL: URL) -> DBCachedRecord? {
+        guard let stamp = DatabaseStamp(dbURL) else { return nil }
+        if let cached = dbCache[convId], cached.stamp == stamp {
             return cached
         }
 
@@ -2712,7 +2773,7 @@ final class HudViewModel: ObservableObject {
 
         let record = DBCachedRecord(
             convId: convId,
-            effectiveMtime: effectiveMtime,
+            stamp: stamp,
             parentConversationId: parentId,
             rootConversationId: rootId,
             projectId: projectId,
@@ -2886,6 +2947,17 @@ final class HudViewModel: ObservableObject {
     // MARK: - Codex Read-Only SQLite + Incremental Rollout Engine
 
     private func resolveCodexStateDBURL() -> URL? {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard uptime >= nextCodexScan else { return codexStateURL }
+        nextCodexScan = uptime + 5
+        if codexWatcher == nil {
+            codexWatcher = watchDirectory(codexDir) { [weak self] in
+                guard let self, self.settings.isCodexEnabled else { return }
+                self.nextCodexScan = 0
+                self.scheduleRefresh()
+            }
+        }
+        codexStateURL = nil
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: codexDir,
             includingPropertiesForKeys: nil,
@@ -2904,6 +2976,7 @@ final class HudViewModel: ObservableObject {
                 bestURL = url
             }
         }
+        codexStateURL = bestURL
         return bestURL
     }
 
@@ -2924,28 +2997,10 @@ final class HudViewModel: ObservableObject {
     }
 
     private func readCodexThreads() -> [CodexThreadRecord] {
-        guard let dbURL = resolveCodexStateDBURL() else {
+        guard let dbURL = resolveCodexStateDBURL(), let stamp = DatabaseStamp(dbURL) else {
             return []
         }
-
-        var mt: TimeInterval = 0
-        var walSize: UInt64 = 0
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: dbURL.path),
-           let d = attrs[.modificationDate] as? Date {
-            mt = d.timeIntervalSince1970
-        }
-        let walPath = dbURL.path + "-wal"
-        if let walAttrs = try? FileManager.default.attributesOfItem(atPath: walPath) {
-            if let wd = walAttrs[.modificationDate] as? Date {
-                mt = max(mt, wd.timeIntervalSince1970)
-            }
-            if let sz = walAttrs[.size] as? NSNumber {
-                walSize = sz.uint64Value
-            }
-        }
-        if mt > 0 && mt == codexThreadsCacheMtime && walSize == codexThreadsCacheWalSize && !codexThreadsCache.isEmpty {
-            return codexThreadsCache
-        }
+        if codexThreadsStamp == stamp { return codexThreadsCache }
 
         guard let conn = openSQLiteReadOnly(dbURL: dbURL) else {
             return codexThreadsCache
@@ -3115,8 +3170,7 @@ final class HudViewModel: ObservableObject {
             )
         }
 
-        codexThreadsCacheMtime = mt
-        codexThreadsCacheWalSize = walSize
+        codexThreadsStamp = stamp
         codexThreadsCache = out
         return out
     }
@@ -3283,7 +3337,7 @@ final class HudViewModel: ObservableObject {
             return 200_000
         }()
 
-        if let envOverride = ProcessInfo.processInfo.environment["AGY_CLI_AUTO_COMPACT_OVERRIDE"],
+        if let envOverride = compactOverride,
            let overrideTokens = parseAutoCompactOverride(envOverride, windowTokens: baseWindow),
            Double(usedTokens) <= Double(overrideTokens) * 1.10 {
             return overrideTokens
@@ -3307,11 +3361,7 @@ final class HudViewModel: ObservableObject {
 
     private func loadCodexModelWindowsIfNeeded() -> [String: Int] {
         let cacheURL = codexDir.appendingPathComponent("models_cache.json")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: cacheURL.path),
-              let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
-            return codexModelWindowsCache
-        }
-        if mtime > 0 && mtime == codexModelWindowsCacheMtime && !codexModelWindowsCache.isEmpty {
+        guard let stamp = FileStamp(cacheURL.path), stamp != codexModelWindowsStamp else {
             return codexModelWindowsCache
         }
         guard let data = try? Data(contentsOf: cacheURL),
@@ -3331,7 +3381,7 @@ final class HudViewModel: ObservableObject {
             let clampedPct = max(50, min(100, effPct))
             map[slug] = Int(Double(rawWin) * Double(clampedPct) / 100.0)
         }
-        codexModelWindowsCacheMtime = mtime
+        codexModelWindowsStamp = stamp
         codexModelWindowsCache = map
         return map
     }
@@ -3745,15 +3795,12 @@ final class HudViewModel: ObservableObject {
     }
 
     private func inspectCodexRollout(threadId: String, rolloutPath: String) -> CodexRolloutState? {
-        guard !rolloutPath.isEmpty,
-              let attrs = try? FileManager.default.attributesOfItem(atPath: rolloutPath),
-              let sizeNum = attrs[.size] as? NSNumber,
-              let mtimeDate = attrs[.modificationDate] as? Date else {
+        guard !rolloutPath.isEmpty, let stamp = FileStamp(rolloutPath) else {
             return codexRolloutCache[threadId]
         }
 
-        let fileSize = sizeNum.uint64Value
-        let mtime = mtimeDate.timeIntervalSince1970
+        let fileSize = stamp.size
+        let mtime = stamp.mtime
         let maxIncrementalDelta: UInt64 = 33_554_432
 
         if var cached = codexRolloutCache[threadId], cached.rolloutPath == rolloutPath {
@@ -4079,20 +4126,7 @@ final class HudViewModel: ObservableObject {
     // MARK: - Auxiliary JSON & Checklist Readers
 
     private func readConversationSummaries() -> [String: SummaryDBEntry] {
-        guard FileManager.default.fileExists(atPath: summariesDBURL.path) else {
-            return summariesCache
-        }
-        var mt: TimeInterval = 0
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: summariesDBURL.path),
-           let d = attrs[.modificationDate] as? Date {
-            mt = d.timeIntervalSince1970
-        }
-        let walPath = summariesDBURL.path + "-wal"
-        if let walAttrs = try? FileManager.default.attributesOfItem(atPath: walPath),
-           let wd = walAttrs[.modificationDate] as? Date {
-            mt = max(mt, wd.timeIntervalSince1970)
-        }
-        if mt > 0 && mt == summariesCacheMtime && !summariesCache.isEmpty {
+        guard let stamp = DatabaseStamp(summariesDBURL), stamp != summariesStamp else {
             return summariesCache
         }
 
@@ -4158,7 +4192,7 @@ final class HudViewModel: ObservableObject {
             nextOrder.append(cid)
         }
 
-        summariesCacheMtime = mt
+        summariesStamp = stamp
         summariesCache = nextMap
         summariesOrderedIds = nextOrder
         return nextMap
@@ -4166,8 +4200,16 @@ final class HudViewModel: ObservableObject {
 
     private func readAnnotationTitle(convId: String) -> String {
         let annURL = appDataDir.appendingPathComponent("annotations/\(convId).pbtxt")
-        guard let text = try? String(contentsOf: annURL, encoding: .utf8),
-              let range = text.range(of: #"title:\s*"((?:\\.|[^"\\])*)""#, options: .regularExpression) else {
+        guard let stamp = FileStamp(annURL.path) else { return "" }
+        if let cached = annotationCache[convId], cached.stamp == stamp { return cached.title }
+        guard let text = try? String(contentsOf: annURL, encoding: .utf8) else { return "" }
+        let title = parseAnnotationTitle(text)
+        annotationCache[convId] = (stamp, title)
+        return title
+    }
+
+    private func parseAnnotationTitle(_ text: String) -> String {
+        guard let range = text.range(of: #"title:\s*"((?:\\.|[^"\\])*)""#, options: .regularExpression) else {
             return ""
         }
         let matched = String(text[range])
@@ -4180,21 +4222,18 @@ final class HudViewModel: ObservableObject {
         return inner.replacingOccurrences(of: "\\\"", with: "\"").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func readHookSessions() -> [String: [String: Any]] {
-        guard let data = try? Data(contentsOf: hudStateURL),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let map = root["sessions"] as? [String: [String: Any]] else {
+    private func readSessions(at url: URL) -> SessionMap {
+        guard let stamp = FileStamp(url.path) else {
+            sessionFiles[url] = nil
             return [:]
         }
-        return map
-    }
-
-    private func readSiblingSessions() -> [String: [String: Any]] {
-        guard let data = try? Data(contentsOf: siblingStatusURL),
+        if let cached = sessionFiles[url], cached.stamp == stamp { return cached.sessions }
+        guard let data = try? Data(contentsOf: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let map = root["sessions"] as? [String: [String: Any]] else {
+              let map = root["sessions"] as? SessionMap else {
             return [:]
         }
+        sessionFiles[url] = (stamp, map)
         return map
     }
 
@@ -4205,13 +4244,11 @@ final class HudViewModel: ObservableObject {
         }
         candidates.append(brainDir.appendingPathComponent(convId).appendingPathComponent("task.md"))
 
-        guard let taskURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
-              let attrs = try? FileManager.default.attributesOfItem(atPath: taskURL.path),
-              let mtime = attrs[.modificationDate] as? Date else {
-            return nil
-        }
+        guard let (taskURL, stamp) = candidates.lazy.compactMap({ url in
+            FileStamp(url.path).map { (url, $0) }
+        }).first else { return nil }
 
-        if let cached = taskCache[convId], cached.mtime == mtime {
+        if let cached = taskCache[convId], cached.stamp == stamp {
             return cached.stats
         }
 
@@ -4267,7 +4304,7 @@ final class HudViewModel: ObservableObject {
             )
             : nil
 
-        taskCache[convId] = CachedTaskMeta(mtime: mtime, stats: stats)
+        taskCache[convId] = CachedTaskMeta(stamp: stamp, stats: stats)
         return stats
     }
 
@@ -4308,15 +4345,17 @@ final class HudViewModel: ObservableObject {
               !raw.hasPrefix("0001-") else {
             return nil
         }
-        if let d = isoFormatterWithFrac.date(from: raw) ?? isoFormatterPlain.date(from: raw) {
-            return d
+        if let cached = isoDateCache[raw] { return cached }
+        var normalized = raw
+        if let space = normalized.firstIndex(of: " ") {
+            normalized.replaceSubrange(space...space, with: "T")
         }
-        if let spaceIdx = raw.firstIndex(of: " ") {
-            var normalized = raw
-            normalized.replaceSubrange(spaceIdx...spaceIdx, with: "T")
-            return isoFormatterWithFrac.date(from: normalized) ?? isoFormatterPlain.date(from: normalized)
+        let date = isoFormatterWithFrac.date(from: normalized) ?? isoFormatterPlain.date(from: normalized)
+        if let date {
+            if isoDateCache.count >= 512 { isoDateCache.removeAll(keepingCapacity: true) }
+            isoDateCache[raw] = date
         }
-        return nil
+        return date
     }
 
     private func maxDate(_ a: Date?, _ b: Date?) -> Date? {
@@ -4494,8 +4533,27 @@ struct HudOpacityScrubber: NSViewRepresentable {
     }
 }
 
-/// Soft stationary ambient wash (no distracting vertical line or moving sweep across text).
+private enum HudAnimationsPausedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private extension EnvironmentValues {
+    var hudAnimationsPaused: Bool {
+        get { self[HudAnimationsPausedKey.self] }
+        set { self[HudAnimationsPausedKey.self] = newValue }
+    }
+}
+
+private extension View {
+    // Keep hidden content mounted for size measurement during the hover morph.
+    func pauseHudAnimations(_ paused: Bool) -> some View {
+        transformEnvironment(\.hudAnimationsPaused) { $0 = $0 || paused }
+    }
+}
+
+/// Soft stationary ambient wash behind the active card.
 struct GlassProgressWash: View {
+    @Environment(\.hudAnimationsPaused) private var paused
     let session: SessionSnapshot
     let theme: HudTheme
 
@@ -4504,7 +4562,7 @@ struct GlassProgressWash: View {
         let accent = theme.ringColor(for: session.phase)
         let washAlpha: Double = theme.isLight ? (isWaiting ? 0.12 : 0.09) : (isWaiting ? 0.16 : 0.12)
 
-        TimelineView(.animation(minimumInterval: 1.0 / 6.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 6.0, paused: paused)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let progress = CGFloat(min(1.0, max(0.18, session.estimatedProgress(at: timeline.date))))
             let breath = isWaiting ? CGFloat(0.68 + 0.32 * 0.5 * (1.0 + sin(t * 2.4))) : 1.0
@@ -4536,6 +4594,7 @@ struct GlassProgressWash: View {
 
 /// S6 · Living Mesh Aurora Backdrop (drifting ocean-cobalt & aurora-emerald blobs behind frosted glass).
 struct LivingAuroraMeshView: View {
+    @Environment(\.hudAnimationsPaused) private var paused
     let isAnimating: Bool
 
     var body: some View {
@@ -4543,7 +4602,7 @@ struct LivingAuroraMeshView: View {
         let auroraMint = Color(red: 0.06, green: 0.73, blue: 0.51)  // #10B981
 
         if isAnimating {
-            TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: paused)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 let dx1 = CGFloat(sin(t * 0.72)) * 28.0
                 let dy1 = CGFloat(cos(t * 0.54)) * 16.0
@@ -4683,12 +4742,82 @@ struct FourPointStarShape: Shape {
     }
 }
 
+/// Fixed geometry lets Core Animation pulse the glyph without invalidating SwiftUI layout.
+private struct ActivityGlyph: NSViewRepresentable {
+    enum Kind { case star, miniStar, equalizer }
+
+    let kind: Kind
+    let color: Color
+    @Environment(\.hudAnimationsPaused) private var paused
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.layer = CALayer()
+        view.wantsLayer = true
+        let count = kind == .equalizer ? 3 : 1
+        for _ in 0..<count {
+            view.layer?.addSublayer(CAShapeLayer())
+        }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        guard let shapes = view.layer?.sublayers as? [CAShapeLayer] else { return }
+        let tint = NSColor(color).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for (index, shape) in shapes.enumerated() {
+            shape.fillColor = tint
+            if kind == .equalizer {
+                shape.bounds = CGRect(x: 0, y: 0, width: 2.2, height: 12)
+                shape.position = CGPoint(x: 1.1 + 4.2 * CGFloat(index), y: 6.5)
+                shape.path = CGPath(roundedRect: shape.bounds, cornerWidth: 1.1, cornerHeight: 1.1, transform: nil)
+            } else {
+                let size: CGFloat = kind == .star ? 15 : 12
+                shape.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+                shape.position = CGPoint(x: size / 2, y: size / 2)
+                shape.path = FourPointStarShape().path(in: shape.bounds).cgPath
+                shape.shadowColor = tint
+                shape.shadowOffset = .zero
+                shape.shadowRadius = 3.5
+                shape.shadowPath = shape.path
+            }
+            if paused {
+                shape.removeAllAnimations()
+            } else if shape.animationKeys()?.isEmpty != false {
+                if kind == .equalizer {
+                    pulse(shape, "transform.scale.y", from: 4.5 / 12, to: 1, speed: 4.2, offset: Double(index) * 1.3 / 4.2)
+                } else {
+                    let large = kind == .star
+                    let speed = large ? 2.85 : 2.8
+                    pulse(shape, "opacity", from: large ? 0.48 : 0.62, to: 1, speed: speed)
+                    pulse(shape, "transform.scale", from: 0.84, to: large ? 1.14 : 1.12, speed: speed)
+                    pulse(shape, "transform.rotation.z", from: 0, to: .pi / 10, speed: speed)
+                    if large { pulse(shape, "shadowOpacity", from: 0, to: 0.38, speed: speed) }
+                }
+            }
+        }
+    }
+
+    private func pulse(_ layer: CALayer, _ key: String, from: Double, to: Double, speed: Double, offset: Double = 0) {
+        let animation = CABasicAnimation(keyPath: key)
+        animation.fromValue = from
+        animation.toValue = to
+        animation.duration = .pi / speed
+        animation.timeOffset = offset
+        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        animation.autoreverses = true
+        animation.repeatCount = .infinity
+        layer.add(animation, forKey: key)
+    }
+}
+
 /// Leading AI Starburst Pulse (active) / Checkmark (completed) / Alert (waiting or error).
 struct SessionStatusGlyph: View {
     let phase: SessionPhase
     let theme: HudTheme
     var styleMode: HudStyleMode = .classic
-    let pulseTick: Bool
 
     var body: some View {
         let accent: Color = {
@@ -4728,22 +4857,9 @@ struct SessionStatusGlyph: View {
             }
             .frame(width: 18, height: 18)
         } else if phase.isActive {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                let wave = 0.5 * (1.0 + sin(t * 2.85))
-                let op = 0.48 + 0.52 * wave
-                let scale = 0.84 + 0.30 * wave
-                let deg = 18.0 * wave
-
-                FourPointStarShape()
-                    .fill(accent)
-                    .frame(width: 15, height: 15)
-                    .opacity(op)
-                    .scaleEffect(scale)
-                    .rotationEffect(.degrees(deg))
-                    .shadow(color: accent.opacity(0.38 * wave), radius: 3.5, x: 0, y: 0)
-                    .frame(width: 18, height: 18)
-            }
+            ActivityGlyph(kind: .star, color: accent)
+                .frame(width: 15, height: 15)
+                .frame(width: 18, height: 18)
         } else {
             FourPointStarShape()
                 .fill(theme.tertiaryText.opacity(0.55))
@@ -4943,16 +5059,10 @@ struct BeaconMiniActiveGlyph: View {
                 .foregroundColor(theme.waitingTitleAccent)
                 .frame(width: size, height: size)
         } else if isActive {
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                let wave = 0.5 + 0.5 * sin(t * 2.8)
-                FourPointStarShape()
-                    .fill(theme.swatchColor)
-                    .frame(width: size, height: size)
-                    .scaleEffect(0.84 + 0.28 * wave)
-                    .rotationEffect(.degrees(18.0 * wave))
-                    .opacity(0.62 + 0.38 * wave)
-            }
+            ActivityGlyph(kind: .miniStar, color: theme.swatchColor)
+                .frame(width: 12, height: 12)
+                .scaleEffect(size / 12)
+                .frame(width: size, height: size)
         } else {
             FourPointStarShape()
                 .fill(theme.tertiaryText.opacity(0.60))
@@ -5037,6 +5147,7 @@ struct BeaconE01TwinPods: View {
 
 /// E02 · 双环复杂功能方表 (Outer Rotating Active Arc + Inner Emerald Done Ring + ✦/✓ Readout)
 struct BeaconE02DualRingWatch: View {
+    @Environment(\.hudAnimationsPaused) private var paused
     @ObservedObject var vm: HudViewModel
     let theme: HudTheme
     let styleMode: HudStyleMode
@@ -5055,7 +5166,7 @@ struct BeaconE02DualRingWatch: View {
 
         VStack(spacing: 4) {
             ZStack {
-                TimelineView(.animation(minimumInterval: active > 0 ? (1.0 / 24.0) : 1.0)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: paused || active == 0)) { timeline in
                     let angle = active > 0
                         ? timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3.2) / 3.2 * 360.0
                         : 0.0
@@ -5120,6 +5231,7 @@ struct BeaconE02DualRingWatch: View {
 
 /// E03 · 双腔沙漏结晶塔 (Upper Active Droplet Chamber + Lower Emerald Crystal Stack)
 struct BeaconE03HourglassTotem: View {
+    @Environment(\.hudAnimationsPaused) private var paused
     @ObservedObject var vm: HudViewModel
     let theme: HudTheme
     let styleMode: HudStyleMode
@@ -5147,7 +5259,7 @@ struct BeaconE03HourglassTotem: View {
                     .fill(theme.dividerColor)
                     .frame(width: 16, height: 1)
                 if active > 0 {
-                    TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
+                    TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: paused)) { timeline in
                         let p = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4
                         Circle()
                             .fill(activeColor)
@@ -5193,6 +5305,7 @@ struct BeaconE03HourglassTotem: View {
 
 /// E04 · 动静双轨星系球 (Inner Orbiting Active Comets + Outer Static Emerald Gem Bezel)
 struct BeaconE04GalaxyOrb: View {
+    @Environment(\.hudAnimationsPaused) private var paused
     @ObservedObject var vm: HudViewModel
     let theme: HudTheme
     let styleMode: HudStyleMode
@@ -5223,7 +5336,7 @@ struct BeaconE04GalaxyOrb: View {
 
             // Inner orbiting active comets
             if active > 0 {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: paused)) { timeline in
                     let deg = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3.6) / 3.6 * 360.0
                     ZStack {
                         Circle()
@@ -5400,18 +5513,11 @@ struct BeaconDynamicIslandPill: View {
                 BeaconMiniActiveGlyph(isActive: active > 0, isWaiting: waiting, theme: .cosmos, size: 12)
 
                 if active > 0 {
-                    TimelineView(.animation(minimumInterval: 1.0 / 18.0)) { timeline in
-                        let t = timeline.date.timeIntervalSinceReferenceDate
-                        HStack(spacing: 2) {
-                            ForEach(0..<3, id: \.self) { i in
-                                let h = 4.5 + 7.5 * (0.5 + 0.5 * sin(t * 4.2 + Double(i) * 1.3))
-                                Capsule()
-                                    .fill(waiting ? Color(red: 1.00, green: 0.82, blue: 0.28) : accentBlue)
-                                    .frame(width: 2.2, height: CGFloat(h))
-                            }
-                        }
-                        .frame(height: 13)
-                    }
+                    ActivityGlyph(
+                        kind: .equalizer,
+                        color: waiting ? Color(red: 1.00, green: 0.82, blue: 0.28) : accentBlue
+                    )
+                    .frame(width: 10.6, height: 13)
                 }
 
                 Text("\(active)")
@@ -5803,6 +5909,7 @@ struct BeaconE07MacroPad: View {
 
 /// E08 · 内扫外锚双区声呐 (Inner Ripple Sonar Blips + Outer Emerald Progress Bezel)
 struct BeaconE08SonarScope: View {
+    @Environment(\.hudAnimationsPaused) private var paused
     @ObservedObject var vm: HudViewModel
     let theme: HudTheme
     let styleMode: HudStyleMode
@@ -5833,7 +5940,7 @@ struct BeaconE08SonarScope: View {
 
             // Inner expanding sonar ripple + target blips
             if active > 0 {
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: paused)) { timeline in
                     let p = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.2) / 2.2
                     Circle()
                         .stroke(activeColor.opacity(1.0 - p), lineWidth: 1.2)
@@ -6623,9 +6730,9 @@ struct UnifiedNotchDynamicIslandView: View {
                     vm.activateAntigravity()
                 }
             },
-            glyphView: glyphView,
+            glyphView: glyphView.pauseHudAnimations(open && !metrics.hasHardwareNotch),
             actionButtons: actionButtons,
-            drawer: drawerContent
+            drawer: drawerContent.pauseHudAnimations(!open)
         )
         .onChange(of: vm.clearableCount) { oldCount, newCount in
             if newCount > oldCount {
@@ -6756,18 +6863,11 @@ struct UnifiedFloatingIslandView: View {
             HStack(spacing: 5.5) {
                 BeaconMiniActiveGlyph(isActive: active > 0, isWaiting: waiting, theme: .cosmos, size: 12)
                 if active > 0 {
-                    TimelineView(.animation(minimumInterval: 1.0 / 18.0)) { timeline in
-                        let t = timeline.date.timeIntervalSinceReferenceDate
-                        HStack(spacing: 2) {
-                            ForEach(0..<3, id: \.self) { i in
-                                let h = 4.5 + 7.5 * (0.5 + 0.5 * sin(t * 4.2 + Double(i) * 1.3))
-                                Capsule()
-                                    .fill(waiting ? Color(red: 1.00, green: 0.82, blue: 0.28) : accentBlue)
-                                    .frame(width: 2.2, height: CGFloat(h))
-                            }
-                        }
-                        .frame(height: 13)
-                    }
+                    ActivityGlyph(
+                        kind: .equalizer,
+                        color: waiting ? Color(red: 1.00, green: 0.82, blue: 0.28) : accentBlue
+                    )
+                    .frame(width: 10.6, height: 13)
                 }
                 Text("\(active)")
                     .font(.system(size: 11.5, weight: .bold, design: .monospaced))
@@ -6843,8 +6943,8 @@ struct UnifiedFloatingIslandView: View {
                     vm.activateAntigravity()
                 }
             },
-            collapsedContent: pillInner,
-            expandedContent: expandedInner
+            collapsedContent: pillInner.pauseHudAnimations(open),
+            expandedContent: expandedInner.pauseHudAnimations(!open)
         )
         .onChange(of: vm.clearableCount) { oldCount, newCount in
             if newCount > oldCount {
@@ -6925,6 +7025,7 @@ private struct AnimatableCornerGlassStage<BeaconView: View, ExpandedInner: View>
 
                     if styleMode == .aurora {
                         LivingAuroraMeshView(isAnimating: activeCount > 0)
+                            .pauseHudAnimations(!isOpenInteractive)
                             .opacity(0.68 + 0.26 * normOp)
                     } else {
                         LinearGradient(
@@ -7149,8 +7250,8 @@ struct UnifiedCornerMorphView: View {
                 unitAnchor: vm.anchorUnitPoint,
                 isOpenInteractive: open,
                 idleAlpha: idleAlpha,
-                beacon: beaconMeasured,
-                expanded: detachedExpanded
+                beacon: beaconMeasured.pauseHudAnimations(open && !isM2Detached),
+                expanded: detachedExpanded.pauseHudAnimations(!open)
             )
         } else {
             let expandedInnerMeasured = ExpandedHudView(vm: vm, theme: effectiveTheme, styleMode: styleMode, panelWidth: 348)
@@ -7191,8 +7292,8 @@ struct UnifiedCornerMorphView: View {
                 unitAnchor: vm.anchorUnitPoint,
                 isOpenInteractive: open,
                 idleAlpha: idleAlpha,
-                beacon: beaconMeasured,
-                expandedInner: expandedInnerMeasured
+                beacon: beaconMeasured.pauseHudAnimations(open),
+                expandedInner: expandedInnerMeasured.pauseHudAnimations(!open)
             )
         }
     }
@@ -7262,6 +7363,7 @@ struct HudRootView: View {
                 )
             }
         }
+        .pauseHudAnimations(!vm.settings.visible)
         .coordinateSpace(name: "hudCanvas")
         .animation(
             vm.isExpanded ? morph.expandAnimation : morph.collapseAnimation,
@@ -7371,7 +7473,7 @@ struct CollapsedCapsuleView: View {
 
             HStack(spacing: 9) {
                 if let s = primary {
-                    SessionStatusGlyph(phase: s.phase, theme: theme, styleMode: styleMode, pulseTick: vm.pulseTick)
+                    SessionStatusGlyph(phase: s.phase, theme: theme, styleMode: styleMode)
                 } else {
                     FourPointStarShape()
                         .fill(theme.tertiaryText.opacity(0.60))
@@ -8000,7 +8102,7 @@ struct SessionCardRow: View {
 
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                SessionStatusGlyph(phase: session.phase, theme: theme, styleMode: styleMode, pulseTick: pulseTick)
+                                SessionStatusGlyph(phase: session.phase, theme: theme, styleMode: styleMode)
 
                                 if showProviderBadge {
                                     ProviderMicroBadge(provider: session.provider, isLight: theme.isLight)
@@ -8069,7 +8171,7 @@ struct SessionCardRow: View {
                         .padding(.vertical, 10)
                     } else {
                         HStack(spacing: 7) {
-                            SessionStatusGlyph(phase: session.phase, theme: theme, styleMode: styleMode, pulseTick: pulseTick)
+                            SessionStatusGlyph(phase: session.phase, theme: theme, styleMode: styleMode)
 
                             if showProviderBadge {
                                 ProviderMicroBadge(provider: session.provider, isLight: theme.isLight)
@@ -8296,6 +8398,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var hoverPollTimer: Timer?
+    private var lastHoverPoint: NSPoint?
+    private var lastHoverRect: NSRect?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -8397,15 +8501,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return event
         }
 
-        // Lightweight 25Hz screen-coordinate fallback ensures click-through & hover stay synced across Spaces/scrolls
-        hoverPollTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.evaluateMouseHover()
-            }
+        // Native events handle motion. The fallback also catches layout changes under a still cursor.
+        hoverPollTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.evaluateMouseHover(fallback: true) }
         }
+        hoverPollTimer?.tolerance = 0.05
     }
 
-    private func evaluateMouseHover() {
+    private func evaluateMouseHover(fallback: Bool = false) {
         guard let panel = panel, vm.settings.visible, panel.isVisible else {
             if panel?.ignoresMouseEvents == false {
                 panel?.ignoresMouseEvents = true
@@ -8433,6 +8536,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             height: cr.height + pad * 2.0
         )
 
+        if fallback && panel.ignoresMouseEvents && !vm.isHovered && !vm.isHoverArming
+            && mouse == lastHoverPoint && hitRect == lastHoverRect {
+            return
+        }
+        lastHoverPoint = mouse
+        lastHoverRect = hitRect
         let inside = hitRect.contains(mouse)
         if panel.ignoresMouseEvents != !inside {
             panel.ignoresMouseEvents = !inside
@@ -8745,7 +8854,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(toggleDim)
 
         let toggleCodex = NSMenuItem(
-            title: "聚合 Codex 会话进度",
+            title: "追踪 Codex 会话",
             action: #selector(toggleCodexEnabled),
             keyEquivalent: ""
         )
@@ -8933,7 +9042,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openAgy.target = self
         menu.addItem(openAgy)
 
-        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") != nil {
+        if vm.settings.isCodexEnabled,
+           NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") != nil {
             let openCodex = NSMenuItem(
                 title: "切回 Codex 主窗口",
                 action: #selector(openCodexWindow),
@@ -8971,8 +9081,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleCodexEnabled() {
-        vm.updateSettings { $0.codexEnabled = !($0.codexEnabled ?? true) }
-        vm.refreshAll()
+        vm.updateSettings { $0.codexEnabled = !$0.isCodexEnabled }
     }
 
     @objc private func selectContextWarnPercent(_ sender: NSMenuItem) {

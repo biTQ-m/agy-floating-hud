@@ -36,7 +36,7 @@ const DEFAULT_SETTINGS = {
   collapsedStyle: 'e05',
   hoverMorph: 'm1',
   hoverDelay: 0.18,
-  codexEnabled: true,
+  codexEnabled: false,
   contextWarnPercent: 75,
 };
 
@@ -94,6 +94,7 @@ const VALID_HOVER_MORPHS = ['m1', 'm2', 'm3', 'm4'];
 function getSettings() {
   const saved = readJsonSafe(SETTINGS_FILE, {});
   const merged = { ...DEFAULT_SETTINGS, ...(saved && typeof saved === 'object' ? saved : {}) };
+  merged.codexEnabled = merged.codexEnabled === true;
   if (merged.theme === 'pine') {
     merged.theme = 'bamboo';
   }
@@ -193,18 +194,21 @@ function isPidAlive(pid) {
   }
 }
 
-function getHelperStatus() {
+function getHelperStatus(settings = getSettings()) {
   const installed = process.platform === 'darwin' && existsSync(HUD_BIN);
   const raw = readJsonSafe(HELPER_STATUS_FILE, null);
   const pid = Number(raw?.pid || 0);
   const running = Boolean(pid && isPidAlive(pid));
+  // The native helper may still be publishing the previous settings during a toggle.
+  const all = running && Array.isArray(raw?.sessions) ? raw.sessions : [];
+  const sessions = settings.codexEnabled ? all : all.filter((s) => s.provider !== 'codex');
   return {
     installed,
     running,
     pid: running ? pid : null,
-    activeCount: running ? Number(raw?.activeCount || 0) : 0,
-    totalTracked: running ? Number(raw?.totalTracked || 0) : 0,
-    sessions: running && Array.isArray(raw?.sessions) ? raw.sessions : [],
+    activeCount: sessions.filter((s) => ['thinking', 'running_tool', 'waiting', 'streaming'].includes(s.phase)).length,
+    totalTracked: sessions.length,
+    sessions,
     updatedAt: raw?.updatedAt || null,
   };
 }
@@ -613,15 +617,16 @@ app.api(
   '/api/state',
   () => {
     lastClientSeenAt = Date.now();
-    const helper = getHelperStatus();
+    const settings = getSettings();
+    const helper = getHelperStatus(settings);
     return {
       ok: true,
       uiBuildTag: getUiBuildTag(),
       fastPort: fastBridgePort,
       helper,
       bridgeConnected: true,
-      settings: getSettings(),
-      sessions: helper.sessions || [],
+      settings,
+      sessions: helper.sessions,
     };
   },
   'GET',
@@ -684,7 +689,7 @@ app.api(
     return {
       ok: true,
       settings,
-      helper: getHelperStatus(),
+      helper: getHelperStatus(settings),
     };
   },
   'POST',
@@ -695,7 +700,7 @@ app.api(
   (data) => {
     const provider = String(data?.provider || '').trim();
     const rawId = typeof data?.rawId === 'string' ? data.rawId.trim() : '';
-    if (provider !== 'codex' || !/^[A-Za-z0-9_-]{8,128}$/.test(rawId)) {
+    if (!getSettings().codexEnabled || provider !== 'codex' || !/^[A-Za-z0-9_-]{8,128}$/.test(rawId)) {
       return { ok: false };
     }
     if (process.platform === 'darwin') {
@@ -755,7 +760,7 @@ app.api(
     return {
       ok: true,
       settings,
-      helper: getHelperStatus(),
+      helper: getHelperStatus(settings),
     };
   },
   'POST',
@@ -773,32 +778,8 @@ app.api(
     return {
       ok: true,
       settings,
-      helper: getHelperStatus(),
+      helper: getHelperStatus(settings),
     };
-  },
-  'POST',
-);
-
-app.api(
-  '/api/open-session',
-  (data) => {
-    const provider = String(data?.provider || '').trim();
-    const rawId = typeof data?.rawId === 'string' ? data.rawId.trim() : '';
-    if (provider !== 'codex' || !/^[A-Za-z0-9_-]{8,128}$/.test(rawId)) {
-      return { ok: false };
-    }
-    if (process.platform === 'darwin') {
-      try {
-        const child = spawn('/usr/bin/open', [`codex://threads/${rawId}`], {
-          detached: true,
-          stdio: 'ignore',
-        });
-        child.unref();
-      } catch {
-        return { ok: false };
-      }
-    }
-    return { ok: true };
   },
   'POST',
 );
